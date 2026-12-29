@@ -521,3 +521,21 @@ def fp16_mega_moe(
         torch.float16,
         _fp16_forward,
     )
+
+def convert_zero_cta_moe(layer):
+    """Install the native PPU training pipeline on a configured MCore MoE layer.
+
+    Call before constructing DDP and the optimizer. The returned function restores
+    the original layer. All ranks must use the same training profile and complete
+    backward before closing the registered workspaces.
+    """
+    from ._mega_moe_ppu import convert_layer
+
+    return convert_layer(layer)
+
+
+def close_zero_cta_workspaces():
+    """Collectively release native training windows before group destruction."""
+    from ._mega_moe_ppu import close_workspaces
+
+    close_workspaces()

@@ -405,7 +405,10 @@ if __name__ == "__main__":
     else:
         install_requires, test_requires = setup_requirements()
         ext_modules = [setup_common_extension()]
-        package_data = {"": ["VERSION.txt"]}
+        package_data = {
+            "": ["VERSION.txt"],
+            "transformer_engine.pytorch._mega_moe_ppu": ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h"],
+        }
         include_package_data = True
         extras_require = {"test": test_requires}
 
