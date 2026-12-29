@@ -656,3 +656,32 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+### Native full-layer training qualification on PPU
+
+The native branch ports the R736 full-layer training schedule. It takes a
+Megatron Core MoE layer with per-expert BF16 parameters, FP32 main gradients
+and the original router and gated shared expert. The adapter preserves the
+parameter objects. Install it before wrapping the layer with DDP.
+
+The two chunks share one PCCL communicator. Each has separate registered
+buffers. The pipeline overlaps token exchange and shared-expert work, saves
+FC1 for backward, then overlaps the gradient exchanges with expert compute.
+Call `close_zero_cta_workspaces()` on all healthy ranks after backward and
+before process-group destruction.
+
+The tuned FP8 training arms quantize activation rows independently in groups
+of 128 channels, using UE8M0 or BF16 scales. Both use native FP8 FC1 weight
+gradients and BF16 FC2 weight gradients. The native adapter requires the
+matching PPU runtime, DeepGEMM headers, and R736 PCCL transport libraries.
+The standalone window example above exercises a separate payload adapter.
+
+For each precision, run the same R736 balanced fixture and maintained driver
+with both packages. Pass the two verified output directories to
+`python benchmarks/gemm/compare_mega_moe_training.py REFERENCE CANDIDATE`.
+The script checks the EP group, layer settings and routing digests on all ranks
+and reports sampled relative L2 against each run's BF16 control. Different
+timing arms can select different kernel schedules, so compare like schedules.
+The EP8 overlay run uses the PR #87 wheel for the rest of TE. The target
+checkout uses GroupedLinear's fused gradient hook when the dummy gradient
+helper is unavailable.

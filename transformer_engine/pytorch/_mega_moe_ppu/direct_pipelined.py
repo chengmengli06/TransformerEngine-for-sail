@@ -217,7 +217,15 @@ def _dy_unpack_stream(device):
 
 
 def _expert_weight_gradients(weights):
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+    from transformer_engine.pytorch.module import base
+
+    # Newer TE releases let MCore consume main_grad directly. Match the
+    # installed GroupedLinear hook contract after the side stream completes.
+    get_dummy_wgrad = getattr(base, "get_dummy_wgrad", None)
+    if get_dummy_wgrad is None:
+        from transformer_engine.pytorch.module.grouped_linear import _finish_wgrad
+
+        return [_finish_wgrad(weight, None, True) for weight in weights]
 
     gradients = []
     # TE shares the backing storage of all dummy gradients of a shape. The
