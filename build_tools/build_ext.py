@@ -31,39 +31,6 @@ from .utils import (
 )
 
 
-class ZeroCTAExtension(setuptools.Extension):
-    """Build the optional PCCL adapter with the PPU compiler."""
-
-    def __init__(self, source, compiler, pccl):
-        super().__init__("transformer_engine._te_pccl_zero_cta", sources=[str(source)])
-        self.compiler = compiler
-        self.pccl = pccl
-
-    def build(self, output):
-        from torch.utils.cpp_extension import include_paths
-
-        output.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                self.compiler,
-                "-std=c++17",
-                "-arch=ppu_15",
-                "-shared",
-                "-Xcompiler",
-                "-fPIC",
-                f"-I{self.pccl}/include",
-                f"-I{sysconfig.get_path('include')}",
-                *[f"-I{path}" for path in include_paths()],
-                self.sources[0],
-                f"-L{self.pccl}/lib",
-                "-lpccl",
-                "-o",
-                str(output),
-            ],
-            check=True,
-        )
-
-
 class CMakeExtension(setuptools.Extension):
     """CMake extension module"""
 
@@ -227,7 +194,7 @@ def get_build_ext(
             # For editable/inplace builds this is not a concern as
             # the SOs will be in a local directory anyway.
             if not self.inplace:
-                target_dir = Path(self.build_lib) / "transformer_engine" / lib_dir
+                target_dir = install_dir / "transformer_engine" / lib_dir
                 target_dir.mkdir(exist_ok=True, parents=True)
 
                 for ext in Path(self.build_lib).glob("*.so"):
@@ -246,12 +213,6 @@ def get_build_ext(
                     shutil.rmtree(nccl_ep_dir)
 
         def build_extensions(self):
-            # Keep PPU device sources out of the PyTorch CUDA compiler.
-            for ext in self.extensions[:]:
-                if isinstance(ext, ZeroCTAExtension):
-                    ext.build(Path(self.get_ext_fullpath(ext.name)))
-                    self.extensions.remove(ext)
-
             # For core lib + JAX install, fix build_ext from pybind11.setup_helpers
             # to handle CUDA files correctly.
             if "pytorch" not in get_frameworks():

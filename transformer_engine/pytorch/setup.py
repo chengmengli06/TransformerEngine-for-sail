@@ -54,7 +54,6 @@ from build_tools.utils import copy_common_headers, min_python_version_str
 from build_tools.te_version import append_local_version, te_raw_version, te_version
 from build_tools.pytorch import (
     setup_pytorch_extension,
-    zero_cta_extensions,
     install_requirements,
     test_requirements,
 )
@@ -167,8 +166,6 @@ if __name__ == "__main__":
             "csrc", current_file_path / "csrc", current_file_path / common_headers_dir
         )
     ]
-
-    ext_modules.extend(zero_cta_extensions("csrc"))
 
     # Setup version and requirements.
     # Having the framework extension depend on the core lib allows

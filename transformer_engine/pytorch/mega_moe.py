@@ -16,7 +16,6 @@ from torch._subclasses.fake_tensor import is_fake
 import transformer_engine_torch as tex
 
 from ._mega_moe_routing import dispatch, redispatch, return_routes
-from ._mega_moe_zero_cta import zero_cta_transport as zero_cta_transport
 
 
 @lru_cache(maxsize=1)
@@ -521,6 +520,7 @@ def fp16_mega_moe(
         torch.float16,
         _fp16_forward,
     )
+
 
 def convert_zero_cta_moe(layer):
     """Install the native PPU training pipeline on a configured MCore MoE layer.

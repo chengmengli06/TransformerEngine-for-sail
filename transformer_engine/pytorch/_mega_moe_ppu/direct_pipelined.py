@@ -977,8 +977,8 @@ class DirectPipelinedExperts(torch.autograd.Function):
         dt1, dt2 = pointers(g1, cache=ctx.cache_tables), pointers(g2, cache=ctx.cache_tables)
         sends=[];done=[]
         segmented=os.environ.get('MEGA_MOE_SEGMENTED_WGRAD','0')=='1'
-        if segmented and (os.environ.get('MEGA_MOE_PAIR_WGRAD','0')=='1' or os.environ.get('MEGA_MOE_WGRAD_PRESET','default')!='default'):
-            raise ValueError('Segmented wgrad requires the native default math and no paired backend')
+        if segmented and os.environ.get('MEGA_MOE_WGRAD_PRESET', 'default') != 'default':
+            raise ValueError('Segmented wgrad requires the native default math')
         segments=[]
         packed_dy = ()
         packed_dy_ready = None
@@ -1413,11 +1413,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 if not ctx.fp8_wgrad:
                     h=saved[i*width+6+int(ctx.reuse_inverse)] if ctx.save_h else recomputed_h if ctx.fused_pointwise else swiglu_forward(z,weights=gp)
                     segments.append((dz,gx,gy,h,rows))
-            elif os.environ.get('MEGA_MOE_PAIR_WGRAD','0')=='1':
-                if os.environ.get('MEGA_MOE_WGRAD_PRESET','default')!='default':raise ValueError('Paired wgrad requires qualified default native tiles')
-                from .paired_wgrad_backend import selected
-                h=saved[i*width+6+int(ctx.reuse_inverse)] if ctx.save_h else recomputed_h if ctx.fused_pointwise else swiglu_forward(z,weights=gp)
-                selected().accumulate(dz,gx,gy,h,rows,dt1,dt2)
             else:
                 expert_wgrad(dz,gx,rows,dw1,dt1,True)
                 h=saved[i*width+6+int(ctx.reuse_inverse)] if ctx.save_h else recomputed_h if ctx.fused_pointwise else swiglu_forward(z,weights=gp)

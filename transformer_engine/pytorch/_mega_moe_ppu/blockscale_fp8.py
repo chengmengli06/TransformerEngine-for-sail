@@ -70,11 +70,7 @@ def matmul(activations, weight, rows, mapping, packed_activation_scales=None):
 
     x, scales = activations
     if x.size(0) and scales.stride(0) == 0:
-        from .panel_projection import matmul as project_common_panels
-
-        return project_common_panels(
-            x, scales[0] if packed_activation_scales is None else packed_activation_scales, *weight, rows.diff(),
-        )
+        raise ValueError("FP8 expert projections require independent scales per token")
     if packed_activation_scales is not None or weight[1].dtype == torch.uint8:
         raise ValueError("Packed projection scales require a broadcast activation scale")
     experts, n, k = weight[0].shape

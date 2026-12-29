@@ -5,7 +5,6 @@
 """PyTorch related extensions."""
 
 import os
-import shutil
 from pathlib import Path
 from importlib import metadata
 
@@ -139,14 +138,3 @@ def setup_pytorch_extension(
         libraries=[str(lib) for lib in libraries],
         library_dirs=[str(lib_dir) for lib_dir in library_dirs],
     )
-
-
-def zero_cta_extensions(csrc):
-    """Include the EP32 transport automatically on PCCL device SDK installations."""
-    from .build_ext import ZeroCTAExtension
-
-    compiler = shutil.which("hgcc")
-    pccl = Path(os.getenv("PCCL_HOME", "/usr/local/pccl"))
-    if not compiler or not (pccl / "include/pccl_device.h").is_file():
-        return []
-    return [ZeroCTAExtension(Path(csrc) / "mega_moe_zero_cta.cu", compiler, pccl)]
