@@ -74,9 +74,17 @@ def test_zero_cta_packaged_headers():
     for path in ("cutlass/arch/memory_ppu.h", "cute/tensor.hpp",
                  "cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp"):
         assert (gemm.actlize() / path).is_file(), path
-    for header in (gemm.INCLUDE / "deep_gemm").rglob("*.cuh"):
-        for filename in re.findall(r'^\s*#include [<"](deep_gemm/[^>"]+)', header.read_text(), re.M):
-            assert (gemm.INCLUDE / filename).is_file(), filename
+    pending = [gemm.INCLUDE / "deep_gemm/impls" / (name + ".cuh")
+               for name in ("bf16_grouped_cute_free", "bf16_grouped_wgrad", "fp8_gemm")]
+    required = set()
+    while pending:
+        header = pending.pop()
+        if header in required:
+            continue
+        required.add(header)
+        for path in re.findall(r'^\s*#include [<"](deep_gemm/[^>"]+)', header.read_text(), re.M):
+            pending.append(gemm.INCLUDE / path)
+    assert required == set((gemm.INCLUDE / "deep_gemm").rglob("*.cuh"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU required")

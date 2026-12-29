@@ -670,3 +670,9 @@ The largest sampled relative L2 errors against BF16 for these schedules were
 The package ships 12 derived kernel headers. The direct native Actlize path
 remains slower on standalone ragged BF16 projections, so the staged epilogue
 continues to use the specialized PPU mainloop.
+
+The static-gradient wheel passed the full 13-case suite. Two 16K EP8
+complete-layer runs measured 15.176 / 15.216 ms BF16, 14.707 / 14.679 ms
+FP8 UE8M0 and 14.703 / 14.679 ms FP8 BF16 scales. Removing the orphaned
+dense epilogue after that replay leaves 11 headers reachable from the three
+grouped GEMM entry points. The header test checks this closure recursively.
