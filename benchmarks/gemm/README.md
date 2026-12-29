@@ -536,13 +536,27 @@ For multiple hosts use your launcher's rendezvous settings with 32 total ranks.
 The default example also works with fewer ranks. Each run prints rank 0's
 loss and checks that input, router and expert gradients exist.
 
+### FP8 forward projections
+
+Use `fp8_mega_moe(*inputs, ep_group=group, scale_format="ue8m0")` or select
+`"bf16"` for BF16 scales. Both use BF16 inputs and master weights, E4M3 FC1
+and FC2 dot products, FP32 accumulation and BF16 outputs. Activations have one
+scale per token per 128 channels. Each 128×128 weight block has its own scale.
+Both widths must be divisible by 128. This eager implementation quantizes on
+each forward call. Backward uses BF16 grouped GEMMs with saved activations.
+Zero-CTA exchanges BF16 payloads. Use the same options on every rank.
+
+```bash
+torchrun --standalone --nproc-per-node=32 examples/pytorch/mega_moe.py --zero-cta --fp8-scales ue8m0
+torchrun --standalone --nproc-per-node=32 examples/pytorch/mega_moe.py --zero-cta --fp8-scales bf16
+```
+
 ### Opt-in EP32 Zero-CTA payload exchange (experimental)
 
 For eager BF16 MegaMoE on 32 M890P PPUs in one PCCL LSA team, the variable-split
 fallback can move hidden-state packets using a symmetric receive window. The
 default path is unchanged. This is a transport experiment, independent of the
-fused EP8/EP16 kernels. It does not add FP8 compute, deduplicate tokens across
-experts or fuse the shared expert.
+fused EP8/EP16 kernels. The transport also works with FP8 projections because exchanged rows stay BF16.
 
 Both the repository and PyTorch package builds automatically include the
 Zero-CTA adapter when `hgcc` is on PATH and `pccl_device.h` is present under
