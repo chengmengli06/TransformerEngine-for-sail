@@ -227,7 +227,7 @@ def get_build_ext(
             # For editable/inplace builds this is not a concern as
             # the SOs will be in a local directory anyway.
             if not self.inplace:
-                target_dir = install_dir / "transformer_engine" / lib_dir
+                target_dir = Path(self.build_lib) / "transformer_engine" / lib_dir
                 target_dir.mkdir(exist_ok=True, parents=True)
 
                 for ext in Path(self.build_lib).glob("*.so"):
