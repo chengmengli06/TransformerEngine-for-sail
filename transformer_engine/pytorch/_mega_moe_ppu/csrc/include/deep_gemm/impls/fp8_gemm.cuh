@@ -21,12 +21,61 @@
 #include "cutlass/gemm/config/gemm_configs.hpp"
 #include "cutlass/epilogue/fusion/ppu_callbacks.hpp"
 #include "tools/util/include/cutlass/util/packed_stride.hpp"
-#include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
-#include <deep_gemm/common/utils_cutlass3.cuh>
+
+#include <cutlass/device_kernel.h>
 #include "cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp"
 namespace deep_gemm {
 using namespace cute;
 using cutlass::KernelHardwareInfo;
+// Expert row counts remain on the device between graph replays.
+template <int SHAPE_N_, int SHAPE_K_, int BLOCK_M, int BLOCK_N, int kNumGroups_>
+struct PackedExperts {
+    static constexpr int SHAPE_N = SHAPE_N_;
+    static constexpr int SHAPE_K = SHAPE_K_;
+    static constexpr int kNumGroups = kNumGroups_;
+    static constexpr int kNumNBlocks = (SHAPE_N + BLOCK_N - 1) / BLOCK_N;
+    struct Params {
+        const int* grouped_layout;
+    };
+    Params params;
+    uint32_t current_iter = 0, curr_group_idx = 0, curr_cumsum = 0;
+    uint32_t curr_group_m = 0, curr_cumsum_m = 0;
+
+    CUTLASS_DEVICE explicit PackedExperts(Params const& p) : params(p) {}
+    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        const auto next_block_idx = (current_iter++) * gridDim.x + blockIdx.x;
+        uint32_t num_m_blocks;
+        while (curr_group_idx < kNumGroups) {
+            curr_group_m = static_cast<uint32_t>(__ldg(params.grouped_layout + curr_group_idx));
+            num_m_blocks = (curr_group_m + BLOCK_M - 1) / BLOCK_M;
+            const auto end = curr_cumsum + num_m_blocks;
+            if (next_block_idx < end * kNumNBlocks) {
+                // Keep two consecutive M tiles together for B reuse. A final
+                // singleton group still visits each N tile exactly once.
+                const uint32_t local = next_block_idx - curr_cumsum * kNumNBlocks;
+                const uint32_t first = local / (2 * kNumNBlocks) * 2;
+                const uint32_t within = local % (2 * kNumNBlocks);
+                const uint32_t height = min(2u, num_m_blocks - first);
+                m_block_idx = first + within % height;
+                n_block_idx = within / height;
+                return true;
+            }
+            ++curr_group_idx;
+            curr_cumsum = end;
+            curr_cumsum_m += curr_group_m;
+        }
+        return false;
+    }
+
+    CUTLASS_DEVICE int curr_problem_m() const { return curr_group_m; }
+    CUTLASS_DEVICE int64_t curr_offset_m() const { return curr_cumsum_m; }
+    CUTLASS_DEVICE int64_t curr_offset_scalea() const { return curr_cumsum_m; }
+    CUTLASS_DEVICE int64_t curr_offset_a() const { return int64_t(curr_cumsum_m) * SHAPE_K; }
+    CUTLASS_DEVICE int64_t curr_offset_b(int) const { return int64_t(curr_group_idx) * SHAPE_N * SHAPE_K; }
+    CUTLASS_DEVICE int64_t curr_offset_c() const { return int64_t(curr_cumsum_m) * SHAPE_N; }
+};
+
+
 
 #ifdef NVTE_MOE_WIRE_HEADER_BYTES
 // Store a complete expert projection directly into the peer return layout.
@@ -83,7 +132,6 @@ template <
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
   class TileScheduler_,
-  bool kEnableSboOverlap = false,
   bool kUseNStageKernel = false
 >
 class DeepGemmUniversal;
@@ -92,15 +140,13 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_,
-  bool kEnableSboOverlap
+  class TileScheduler_
 >
 class DeepGemmUniversal<
   ProblemShape_,
   CollectiveMainloop_,
   CollectiveEpilogue_,
   TileScheduler_,
-  kEnableSboOverlap,
   false
 > {
 public:
@@ -136,7 +182,6 @@ public:
   using EpilogueParams = typename CollectiveEpilogue::Params;
 
   using TileScheduler = TileScheduler_;
-  using TileSchedulerArguments = typename TileScheduler::Arguments;
   using TileSchedulerParams = typename TileScheduler::Params;
   using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
 
@@ -162,13 +207,10 @@ public:
 
   // Kernel entry point API
   struct Params {
-    GemmUniversalMode mode{};
     ProblemShape problem_shape{};
     MainloopParams mainloop{};
     EpilogueParams epilogue{};
-    KernelHardwareInfo hw_info{};
     TileSchedulerParams scheduler{};
-    void* workspace{nullptr};
     int32_t* signal{nullptr};
   };
 
@@ -179,16 +221,9 @@ public:
     using namespace cute;
     using X = Underscore;
     int warp_idx = cutlass::canonical_warp_idx_sync();
-    if (TileScheduler::GEMM_TYPE == GemmType::GroupedMasked) {
-      // group is small 8|16, just prefetch one cacheline
-      __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout));
-    } else if (TileScheduler::GEMM_TYPE == GemmType::GroupedNoPad) {
-      // each warp prefetch one cacheline
-      if (warp_idx < N_PREFETCH_CACHELINE) {
-        __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout + (warp_idx<<5)));
-      }
+    if (warp_idx < N_PREFETCH_CACHELINE) {
+      __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout + (warp_idx << 5)));
     }
-
     TileScheduler deep_scheduler{params.scheduler};
 
     // Preconditions
@@ -293,15 +328,6 @@ public:
         (char*)&shared_storage.tensors.epilogue
       );
 #endif
-      if constexpr(kEnableSboOverlap && TileScheduler::GEMM_TYPE == GemmType::GroupedMasked) {
-        cp_async_wait<0>();
-        __syncthreads();
-
-        if (threadIdx.x == 0) {
-          atomic_add_release_global(params.signal + deep_scheduler.curr_group_idx
-                  * ceil_div(deep_scheduler.params.shape_m, TileScheduler::BLOCK_M) + m_block_idx, 1);
-        }
-      }
     } // Scheduler work fetch loop
   }
 };
@@ -310,15 +336,13 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_,
-  bool kEnableSboOverlap
+  class TileScheduler_
 >
 class DeepGemmUniversal<
   ProblemShape_,
   CollectiveMainloop_,
   CollectiveEpilogue_,
   TileScheduler_,
-  kEnableSboOverlap,
   true
 > {
 public:
@@ -354,7 +378,6 @@ public:
   using EpilogueParams = typename CollectiveEpilogue::Params;
 
   using TileScheduler = TileScheduler_;
-  using TileSchedulerArguments = typename TileScheduler::Arguments;
   using TileSchedulerParams = typename TileScheduler::Params;
   using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
 
@@ -376,7 +399,7 @@ public:
   static constexpr uint32_t MinBlocksPerMultiprocessor = ((BlockM == 64) && (BlockN == 128) && (BlockK == 128)) ? 4 : 1;
   static constexpr uint32_t NumMmaWarpGroups = 1;
   static constexpr uint32_t N_PREFETCH_CACHELINE = cute::ceil_div(TileScheduler::kNumGroups, 32); // numGroups * sizeof(int) / 128 Byte = cacheline
-  static constexpr int N_EXPAND = KernelAiuMultistageOnN::N_EXPAND;
+  static constexpr int N_EXPAND = 4;
   static constexpr int Stages = TileScheduler::SHAPE_K < BlockK * DispatchPolicy::Stages ? TileScheduler::SHAPE_K / BlockK : DispatchPolicy::Stages;
 
   // Kernel level shared memory storage
@@ -393,13 +416,10 @@ public:
 
   // Kernel entry point API
   struct Params {
-    GemmUniversalMode mode{};
     ProblemShape problem_shape{};
     MainloopParams mainloop{};
     EpilogueParams epilogue{};
-    KernelHardwareInfo hw_info{};
     TileSchedulerParams scheduler{};
-    void* workspace{nullptr};
     int32_t* signal{nullptr};
   };
 
@@ -415,16 +435,9 @@ public:
     using X = Underscore;
 
     int warp_idx = cutlass::canonical_warp_idx_sync();
-    if (TileScheduler::GEMM_TYPE == GemmType::GroupedMasked) {
-      // group is small 8|16, just prefetch one cacheline
-      __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout));
-    } else if (TileScheduler::GEMM_TYPE == GemmType::GroupedNoPad) {
-      // each warp prefetch one cacheline
-      if (warp_idx < N_PREFETCH_CACHELINE) {
-        __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout + (warp_idx<<5)));
-      }
+    if (warp_idx < N_PREFETCH_CACHELINE) {
+      __ppu_prefetch_KSD((void*)(params.scheduler.grouped_layout + (warp_idx << 5)));
     }
-
     TileScheduler deep_scheduler{params.scheduler};
 
     // Preconditions
@@ -838,15 +851,6 @@ public:
         }
       } // for n_iter
 
-      if constexpr(kEnableSboOverlap && TileScheduler::GEMM_TYPE == GemmType::GroupedMasked) {
-        cp_async_wait<0>();
-        __syncthreads();
-
-        if (threadIdx.x == 0) {
-          atomic_add_release_global(params.signal + deep_scheduler.curr_group_idx
-                  * ceil_div(deep_scheduler.params.shape_m, TileScheduler::BLOCK_M) + m_block_idx, 1);
-        }
-      }
     } // Scheduler work fetch loop
   }
 };
@@ -856,9 +860,7 @@ template <int32_t SHAPE_N, int32_t SHAPE_K,
           int32_t WARP_M, int32_t WARP_N,
           int32_t BLOCK_N_PADDING,
           int32_t kSwizzleDMode,
-          int32_t kNumGroups, int32_t kNumStages,
-          GemmType kGemmType,
-          bool kEnableSboOverlap = false>
+          int32_t kNumGroups, int32_t kNumStages>
 class Fp8Gemm {
 
 public:
@@ -901,7 +903,7 @@ public:
     using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
     using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());                     // Layout type for SFB matrix operand
 
-    static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
+    static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * 4) == 0)
                                               && (BLOCK_K == 128) && (SHAPE_K % BLOCK_K == 0) && kNumStages == 2;
 
     using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -942,25 +944,24 @@ public:
         CollectiveEpilogueNoTsm
     >::type;
 
-    static void run(__ppu_bfloat16* gmem_d,
+    static int run(__ppu_bfloat16* gmem_d,
                     __hg_fp8_e4m3* input_a,
                     __hg_fp8_e4m3* input_b,
                     float* scales_a,
                     float* scales_b,
                     int* grouped_layout,
-                    int32_t shape_m, uint32_t expected_m,
+                    int32_t shape_m,
                     hggcStream_t stream,
-                    int num_sms, uint32_t smem_size, int32_t* signal = nullptr) {
-        constexpr int N_EXPAND = kUseNStageKernel ? KernelAiuMultistageOnN::N_EXPAND : 1;
-        using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, kNumGroups>;
+                    int num_sms, int32_t* signal = nullptr) {
+        constexpr int N_EXPAND = kUseNStageKernel ? 4 : 1;
+        using TileScheduler = PackedExperts<SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, kNumGroups>;
 
         using GemmKernel = typename deep_gemm::DeepGemmUniversal<
           Shape<int,int,int,int>,
           CollectiveMainloop,
           CollectiveEpilogue,
           TileScheduler,
-          kEnableSboOverlap,
-          kUseNStageKernel
+                  kUseNStageKernel
         >;
 
         using StrideA = typename GemmKernel::StrideA;
@@ -983,10 +984,16 @@ public:
         cutlass::float_e4m3_t* converted_input_b = reinterpret_cast<cutlass::float_e4m3_t*>(input_b);
         cutlass::float_e4m3_t* converted_input_a = reinterpret_cast<cutlass::float_e4m3_t*>(input_a);
         cutlass::bfloat16_t* converted_output = reinterpret_cast<cutlass::bfloat16_t*>(gmem_d);
-        int max_blocks_per_cu = compute_occupancy_for_kernel<GemmKernel>();
-        cutlass::KernelHardwareInfo hw_info;
-        hw_info.device_id = 0;
-        hw_info.cu_count = num_sms * max_blocks_per_cu;
+        constexpr int bytes = GemmKernel::SharedStorageSize;
+        auto fn = cutlass::device_kernel<GemmKernel>;
+        if (bytes >= 48 * 1024) {
+            auto status = hggcFuncSetAttribute(fn, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes);
+            if (status != hggcSuccess) return int(status);
+        }
+        int max_blocks_per_cu = 0;
+        auto status = hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_blocks_per_cu, fn, GemmKernel::MaxThreadsPerBlock, bytes);
+        if (status != hggcSuccess) return int(status);
         // Both grouped projections use the native Actlize collectives without workspace.
         auto shape = cute::make_shape(shape_m, SHAPE_N, SHAPE_K, 1);
         auto scheduled = shape;
@@ -995,20 +1002,17 @@ public:
             cute::get<1>(scheduled) = shape_m;
         }
         typename GemmKernel::Params params{
-            cutlass::gemm::GemmUniversalMode::kGemm, scheduled,
+            scheduled,
             CollectiveMainloop::to_underlying_arguments(shape,
                 {converted_input_a, stride_A, converted_input_b, stride_B, 4,
                  scales_a, layout_SFA, scales_b, layout_SFB}, nullptr),
             CollectiveEpilogue::to_underlying_arguments(shape,
                 {{1, 0}, nullptr, stride_D, converted_output, stride_D}, nullptr),
-            hw_info, {static_cast<uint32_t>(cute::get<0>(scheduled)), grouped_layout}, nullptr, signal
+            {grouped_layout}, signal
         };
-        dim3 const block = GemmKernel::MaxThreadsPerBlock;
-        dim3 const grid = hw_info.cu_count;
-        int sharemem_size = GemmKernel::SharedStorageSize;
-        cutlass::device_kernel<GemmKernel><<<grid, block, sharemem_size, stream>>>(params);
-
-
+        const int blocks = num_sms * max_blocks_per_cu;
+        cutlass::device_kernel<GemmKernel><<<blocks, GemmKernel::MaxThreadsPerBlock, bytes, stream>>>(params);
+        return int(hggcGetLastError());
   }
 };
 

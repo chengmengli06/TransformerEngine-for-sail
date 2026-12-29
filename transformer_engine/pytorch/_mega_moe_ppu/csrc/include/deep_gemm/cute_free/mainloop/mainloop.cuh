@@ -5,7 +5,6 @@
 #include "cutlass/arch/arch.h"
 #include "cutlass/arch/memory_ppu.h"
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
-#include <deep_gemm/common/utils_rtc.cuh>
 
 namespace deep_gemm {
 namespace mainloop {
@@ -487,7 +486,7 @@ struct Mainloop {
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       Hook&& hook) {
 
-    int total_k_tiles = ceil_div(params.K, BLOCK_K);
+    int total_k_tiles = (params.K + BLOCK_K - 1) / BLOCK_K;
 
     // Smem base pointers
     Element* smem_a = reinterpret_cast<Element*>(smem);
@@ -546,7 +545,7 @@ struct Mainloop {
       char* smem, int warp_id, Params const& params, int m_offset, int n_offset) {
     Element* smem_a = reinterpret_cast<Element*>(smem);
     Element* smem_b = smem_a + STAGES * BLOCK_M * BLOCK_K;
-    const int total_k_tiles = ceil_div(params.K, BLOCK_K);
+    const int total_k_tiles = (params.K + BLOCK_K - 1) / BLOCK_K;
     #pragma unroll
     for (int s = 0; s < kPrologueIssued; ++s) {
       if (warp_id == 0 && s < total_k_tiles) {

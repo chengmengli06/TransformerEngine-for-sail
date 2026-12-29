@@ -176,13 +176,12 @@ def _fp8_kernel(n, k, experts, config):
     code = f"""
 #include <deep_gemm/impls/fp8_gemm.cuh>
 using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
-                              {experts},{stages},GemmType::GroupedNoPad>;
+                              {experts},{stages}>;
 extern "C" void launch(void* a,void* sa,void* b,void* sb,void* out,int* counts,
                        int m,int sms,void* stream,int& status) {{
-    Gemm::run(static_cast<__ppu_bfloat16*>(out),static_cast<__hg_fp8_e4m3*>(a),
+    status = Gemm::run(static_cast<__ppu_bfloat16*>(out),static_cast<__hg_fp8_e4m3*>(a),
               static_cast<__hg_fp8_e4m3*>(b),static_cast<float*>(sa),static_cast<float*>(sb),
-              counts,m,m/{experts},static_cast<hggcStream_t>(stream),sms,{smem[0]});
-    status=hggcGetLastError();
+              counts,m,static_cast<hggcStream_t>(stream),sms);
 }}
 """
     args = (("a", torch.float8_e4m3fn), ("sa", torch.float32), ("b", torch.float8_e4m3fn),

@@ -626,3 +626,19 @@ expert weight gradients varied across runs, including two runs of the parent
 wheel. The largest sampled relative L2 difference on the repeat was 0.054
 for expert weights. Check the numerical tolerances and schedule controls
 before using these numbers as a performance reference.
+
+The packed-only FP8 launcher uses the Actlize device entry point and sends
+expert counts directly to its persistent scheduler. It checks the SDK's
+occupancy and dynamic shared-memory return codes. No padded, masked, or
+batch-specific scheduler is needed. The wheel contains 13 derived headers.
+All 12 adapter tests passed. The packed and scatter projections matched the
+previous kernels bitwise for the uneven and balanced test inputs.
+
+| Complete EP8 replay, 16K per rank | BF16 | FP8 UE8M0 | FP8 BF16 scales |
+|---|---:|---:|---:|
+| Packed first (ms) | 15.157 | 15.244 | 15.227 |
+| Packed repeat (ms) | 15.178 | 14.673 | 14.649 |
+
+Each run used the same 80-pair qualification and the fixture-side shared
+expert adapter. All router hashes matched and no schedule failed the numerical
+threshold. The maximum schedule error relative to its limit was 0.77.

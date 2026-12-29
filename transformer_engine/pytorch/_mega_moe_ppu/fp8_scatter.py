@@ -15,15 +15,14 @@ def kernel(n, k, experts, config, dense_payload=False):
 #define NVTE_MOE_WIRE_HEADER_BYTES {header_bytes}
 #include <deep_gemm/impls/fp8_gemm.cuh>
 using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
-                            {experts},{stages},GemmType::GroupedNoPad>;
+                            {experts},{stages}>;
 extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* inverse,
     void* counts,int m,int sms,void* stream,int& return_code){{
- Gemm::run(reinterpret_cast<__ppu_bfloat16*>(static_cast<char*>(wire)+{header_bytes}),
+ return_code = Gemm::run(reinterpret_cast<__ppu_bfloat16*>(static_cast<char*>(wire)+{header_bytes}),
            static_cast<__hg_fp8_e4m3*>(a),static_cast<__hg_fp8_e4m3*>(b),
            static_cast<float*>(sa),static_cast<float*>(sb),static_cast<int*>(counts),
-           m,m/{experts},static_cast<hggcStream_t>(stream),
-           sms,{smem[0]},static_cast<int*>(inverse));
- return_code=hggcGetLastError();
+           m,static_cast<hggcStream_t>(stream),
+           sms,static_cast<int*>(inverse));
 }}
 """
     args = (
