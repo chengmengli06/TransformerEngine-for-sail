@@ -557,26 +557,28 @@ call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
 
-### Training with native PPU Zero-CTA MegaMoE
+### Routed expert training with Zero-CTA on PPU
 
-Install the adapter on a TP1 MCore MoE layer before DDP and optimizer setup.
-It expects grouped, bias-free experts with BF16 parameters and FP32 main
-gradients. It overlaps two chunks of expert traffic with the shared expert
-and reuses registered PCCL workspaces across training steps.
+The caller owns the router, auxiliary loss and shared expert. Pass the router's
+global expert IDs and probabilities to the routed expert function. The input
+is BF16 with shape [tokens, hidden]. Each local expert has contiguous BF16
+weights with FP32 main gradient buffers, FC1 [2I, H] and FC2 [H, I]. Use the
+same two-chunk capacity and precision schedule on all ranks.
 
 ```python
-from transformer_engine.pytorch.mega_moe import convert_zero_cta_moe, close_zero_cta_workspaces
+from transformer_engine.pytorch.mega_moe import zero_cta_mega_moe, close_zero_cta_workspaces
 
-restore = convert_zero_cta_moe(moe_layer)
-output, _ = moe_layer(hidden_states)
-output.backward(output_gradient)
-# After the last backward, on all healthy ranks, before process group teardown:
-restore()
+routed = zero_cta_mega_moe(
+    x, expert_ids.long(), probabilities.float(), fc1_weights, fc2_weights,
+    ep_group=ep_group, capacity=routes_per_peer,
+)
+output = routed + shared_output
+output.backward(dy)
+# After the final backward on all healthy ranks, before group destruction:
 close_zero_cta_workspaces()
 ```
 
-The training pipeline uses the maintained PPU runtime with its PCCL window
-and live-dispatch libraries, DeepGEMM headers and SwiGLU backend. The tuned
-FP8 schedules use one UE8M0 or BF16 scale per token per 128 channels. Weights
-use 128×128 blocks. The measured schedule uses FP8 FC1 weight gradients and
-BF16 FC2 weight gradients. Both save FC1 for backward.
+The native training path uses the PPU runtime's PCCL exchange libraries,
+DeepGEMM headers and SwiGLU backend. FP8 uses a separate UE8M0 or BF16 scale
+per token per 128 channels and 128×128 expert weight blocks. The tuned training
+schedule uses FP8 FC1 weight gradients and BF16 FC2 weight gradients.

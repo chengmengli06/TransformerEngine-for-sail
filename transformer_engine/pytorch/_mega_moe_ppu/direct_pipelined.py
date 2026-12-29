@@ -1545,7 +1545,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
             if return_workspace.reusable is None:
                 return_workspace.reusable = torch.cuda.Event()
             return_workspace.reusable.record(comm if early_probability else main)
-        from .megatron import CALLS
 
         if ctx.weight_gate:
             gate_gradient = dy.new_empty(())
@@ -1553,5 +1552,4 @@ class DirectPipelinedExperts(torch.autograd.Function):
         else:
             gate_gradient = None
             gradients = _expert_weight_gradients(weights)
-        CALLS["weight_backward"] += 2
         return dx, None, dp, None, None, None, None, None, gate_gradient, *gradients

@@ -54,64 +54,8 @@ std::vector<torch::Tensor> backward_recompute(torch::Tensor dh, torch::Tensor z,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {dz,dp,h};
 }
-template <typename RouterScalar, bool VectorLoads = false>
-__global__ void sum_input_gradients(const Pack* shared, const Pack* routed,
-                                    const RouterScalar* router, Pack* output, int vectors) {
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= vectors) return;
-    Pack s = shared[index], r = routed[index], result;
-    float input[8];
-    if constexpr (VectorLoads) {
-        const auto* row = reinterpret_cast<const float4*>(router) + index * 2;
-        const float4 lo = row[0], hi = row[1];
-        input[0] = lo.x; input[1] = lo.y; input[2] = lo.z; input[3] = lo.w;
-        input[4] = hi.x; input[5] = hi.y; input[6] = hi.z; input[7] = hi.w;
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) input[i] = float(router[index * 8 + i]);
-    }
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const BF partial = BF(float(s.v[i]) + float(r.v[i]));
-        result.v[i] = BF(float(partial) + float(BF(input[i])));
-    }
-    output[index] = result;
-}
 
-torch::Tensor join_input_gradients(torch::Tensor shared, torch::Tensor routed, torch::Tensor router) {
-    for (const auto& item : {shared, routed, router}) {
-        TORCH_CHECK(item.is_cuda() && item.is_contiguous()
-            && item.sizes() == shared.sizes() && item.device() == shared.device()
-            && item.numel() % 8 == 0, "Expected matching contiguous BF16 input gradients");
-    }
-    TORCH_CHECK(shared.scalar_type() == torch::kBFloat16 && routed.scalar_type() == torch::kBFloat16
-        && (router.scalar_type() == torch::kFloat32 || router.scalar_type() == torch::kBFloat16),
-        "Invalid gradient dtypes for ordered input reduction");
-    c10::cuda::CUDAGuard guard(shared.device());
-    auto output = torch::empty_like(shared);
-    const int vectors = shared.numel() / 8;
-    if (vectors) {
-        auto launch = [&](auto* router_values) {
-            sum_input_gradients<<<(vectors + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-                reinterpret_cast<const Pack*>(shared.data_ptr<BF>()),
-                reinterpret_cast<const Pack*>(routed.data_ptr<BF>()), router_values,
-                reinterpret_cast<Pack*>(output.data_ptr<BF>()), vectors);
-        };
-        if (router.scalar_type() == torch::kFloat32) {
-            const char* vector = std::getenv("MEGA_MOE_VECTOR_ROUTER_JOIN");
-            if (vector && vector[0] == '1')
-                sum_input_gradients<float, true><<<(vectors + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-                    reinterpret_cast<const Pack*>(shared.data_ptr<BF>()),
-                    reinterpret_cast<const Pack*>(routed.data_ptr<BF>()),
-                    router.data_ptr<float>(), reinterpret_cast<Pack*>(output.data_ptr<BF>()), vectors);
-            else launch(router.data_ptr<float>());
-        } else launch(router.data_ptr<BF>());
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    return output;
-}
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
-    m.def("backward_recompute",&backward_recompute);
-    m.def("join_input_gradients",&join_input_gradients);
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("backward_recompute", &backward_recompute);
 }
