@@ -85,14 +85,14 @@ def zero_cta_transport(group, *, hidden_size, rows_per_peer):
 
     # Report a missing extension before peers enter the native communicator.
     try:
-        import _te_pccl_zero_cta as pccl
+        from transformer_engine import _te_pccl_zero_cta as pccl
     except ImportError:
         pccl = None
     missing = config.new_tensor([int(pccl is None)])
     dist.all_reduce(missing, group=group)
     if missing.item():
         raise ImportError(
-            "Build _te_pccl_zero_cta on each worker as described in benchmarks/gemm/README.md"
+            "Reinstall TE with hgcc on PATH and PCCL_HOME pointing to the PCCL device SDK"
         )
 
     key = [None]

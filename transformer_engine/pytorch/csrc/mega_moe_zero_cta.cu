@@ -2,7 +2,7 @@
 //
 // See LICENSE for license information.
 
-// Standalone PPU-only adapter. The TE wheel does not link this helper.
+// Optional PPU adapter linked separately so the main TE extension can load without PCCL.
 #include <hggc_runtime.h>
 #include <pccl.h>
 #include <pccl_device.h>

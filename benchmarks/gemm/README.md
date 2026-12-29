@@ -524,23 +524,12 @@ default path is unchanged. This is a transport experiment, independent of the
 fused EP8/EP16 kernels. It does not add FP8 compute, deduplicate tokens across
 experts or fuse the shared expert.
 
-Build the optional helper separately on every worker (or once on a shared
-path for identical workers). It is outside the TE wheel. Use the PPU SDK with
-PCCL 2.2 device headers, Python and pybind11 from the TE environment.
-Run from the repository root with the SDK environment sourced.
-
-```bash
-set -euo pipefail
-PCCL_HOME=${PCCL_HOME:-/usr/local/pccl}
-mkdir -p build/zero-cta
-hgcc -std=c++17 -arch=ppu_15 -shared -Xcompiler -fPIC \
-    -I"$PCCL_HOME/include" $(python -m pybind11 --includes) \
-    transformer_engine/pytorch/csrc/mega_moe_zero_cta.cu -L"$PCCL_HOME/lib" -lpccl \
-    -o build/zero-cta/_te_pccl_zero_cta.so
-export PYTHONPATH="$PWD/build/zero-cta:${PYTHONPATH:-}"
-export LD_LIBRARY_PATH="$PCCL_HOME/lib:${LD_LIBRARY_PATH:-}"
-python -c "import _te_pccl_zero_cta"
-```
+Both the repository and PyTorch package builds automatically include the
+Zero-CTA adapter when `hgcc` is on PATH and `pccl_device.h` is present under
+`$PCCL_HOME/include` (default `/usr/local/pccl/include`). Source the PPU SDK
+before installing TE and make `libpccl.so` available to the runtime loader.
+Without the SDK the build skips the adapter. To verify the installed package,
+run `python -c "from transformer_engine import _te_pccl_zero_cta"`.
 
 Use a TE build from this checkout. Select the local device before entering
 the context and use the same communicator, shape and operation order on
