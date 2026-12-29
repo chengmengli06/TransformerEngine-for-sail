@@ -11,7 +11,7 @@ SEND_COUNTS=[]
 def extension():
     from torch.utils.cpp_extension import load
     ppu=torch.cuda.get_device_name().startswith(('ZW-M890','PPU-ZW'))
-    return load(name='mega_moe_expert_routing_fp8_fused_input_compact_dp_cuda',sources=[str(Path(__file__).parent/'csrc/expert_routing.cu')],
+    return load(name='mega_moe_zero_cta_route_fp8_fused_input_compact_dp_cuda',sources=[str(Path(__file__).parent/'csrc/zero_cta_route.cu')],
                 extra_cuda_cflags=['-O3']+(['-no-simt'] if ppu else []),verbose=False)
 
 def pack(x,ids,p,experts,peers,capacity,chunks=1):

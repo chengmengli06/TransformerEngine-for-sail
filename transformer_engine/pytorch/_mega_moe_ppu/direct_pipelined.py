@@ -5,7 +5,7 @@ import os
 import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
-from .expert_routing import (CONTIGUOUS_PACKET_ALIGNMENT, extension, pack, pack_compact,
+from .zero_cta_route import (CONTIGUOUS_PACKET_ALIGNMENT, extension, pack, pack_compact,
                             unpack, unpack_compact)
 from . import blockscale_fp8
 from .pipelined import comm_stream, enqueue, expert_wgrad, gemm, pointers, poison_tail
