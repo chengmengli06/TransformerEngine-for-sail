@@ -516,6 +516,26 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 python qa/L0_pytorch_mega_moe_rtc/verify_ep16.py qwen-ep16.json
 ```
 
+### Training with BF16 MegaMoE
+
+[The training example](../../examples/pytorch/mega_moe.py) runs a router,
+two routed experts per token, and backward. Each rank owns eight experts.
+The router selects global expert IDs and normalizes the selected scores in
+FP32. MegaMoE exchanges tokens, applies FC1, SwiGLU and FC2, and combines
+the results. Add any shared expert output in the caller before computing loss.
+
+From the repository root with TE installed, run the default transport first.
+For a single 32-PPU LSA team, repeat with the same inputs and Zero-CTA enabled:
+
+```bash
+torchrun --standalone --nproc-per-node=32 examples/pytorch/mega_moe.py
+torchrun --standalone --nproc-per-node=32 examples/pytorch/mega_moe.py --zero-cta
+```
+
+For multiple hosts use your launcher's rendezvous settings with 32 total ranks.
+The default example also works with fewer ranks. Each run prints rank 0's
+loss and checks that input, router and expert gradients exist.
+
 ### Opt-in EP32 Zero-CTA payload exchange (experimental)
 
 For eager BF16 MegaMoE on 32 M890P PPUs in one PCCL LSA team, the variable-split
