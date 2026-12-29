@@ -556,6 +556,17 @@ with zero_cta_transport(ep_group, hidden_size=2048, rows_per_peer=10240):
         y.backward(dy)
 ```
 
+A **window** is a receive buffer in each rank's GPU memory that PCCL registers
+so other ranks can write to it directly. Each receiver reserves 32 slots, one
+per sender. For example, when rank 3 sends 100 rows to rank 7, it writes the
+first 100 rows of slot 3 on rank 7. Rank 7 reads only those rows, even if the
+slot holds 10,240. The slot number identifies the sender, not the expert.
+
+Entering `zero_cta_transport` allocates and registers the buffer once per rank.
+The ranks synchronize before reusing the slots so a new exchange cannot
+overwrite rows that another rank is still reading. Exiting the context
+unregisters the buffer and releases its storage.
+
 * Use eager execution with a single issuing thread and identical EP group
   membership throughout the context. Do not capture or compile the context.
   Collective setup rejects missing extensions and incompatible window sizes.

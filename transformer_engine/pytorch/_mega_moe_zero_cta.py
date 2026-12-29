@@ -22,6 +22,12 @@ def _select_window(window, counts):
 
 
 class _Window:
+    """Own a PCCL-registered GPU receive buffer with one slot per sender.
+
+    Each slot holds up to capacity routed rows. The native adapter reuses
+    this storage across exchanges until the transport context closes.
+    """
+
     def __init__(self, native, capacity, hidden, device):
         self.native = native
         self.capacity = capacity
