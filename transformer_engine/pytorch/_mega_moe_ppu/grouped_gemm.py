@@ -83,7 +83,7 @@ def _bf16_kernel(ctas, template, wgrad):
     if wgrad:
         header = "bf16_grouped_wgrad"
         params = "WgradParams"
-        values = """(const moe_gemm::bf16w*)a, (const moe_gemm::bf16w*)b, nullptr,
+        values = """(const moe_gemm::bf16w*)a, (const moe_gemm::bf16w*)b,
                     (void* const*)table, rows, g, m, n"""
     else:
         header = "bf16_grouped_cute_free"
@@ -132,7 +132,7 @@ def grouped_wgrad(dy, x, out, rows, pointers, accumulate, block_m, block_n):
     mode = 2 if accumulate else int(out.dtype == torch.float32)
     if out.dtype != torch.float32 and (accumulate or out.dtype != torch.bfloat16):
         raise ValueError("Accumulation requires FP32 expert gradients")
-    template = f"WgradKernel<{block_m},{block_n},64,3,{mode},false>"
+    template = f"WgradKernel<{block_m},{block_n},64,3,{mode}>"
     launch = _bf16_kernel(1, template, True)
     launch(dy, x, pointers, rows, rows, pointers.numel(), dy.size(1), x.size(1),
            get_num_sms(), torch.cuda.current_stream())

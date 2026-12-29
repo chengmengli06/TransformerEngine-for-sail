@@ -10,12 +10,8 @@ import hashlib
 INFO={}
 CALLS=Counter()
 KERNEL_SOURCE=r'''
-using Native=moe_gemm::WgradKernel<256,256,64,3,2,false>;
-using Seg=moe_gemm::WgradKernel<256,256,64,3,2,false>;
+using Seg=moe_gemm::WgradKernel<256,256,64,3,2>;
 struct Inputs { const int64_t* table; void*const* d1; void*const* d2; int chunks,experts; };
-__global__ __launch_bounds__(Native::kThreads,1) void native_reference(moe_gemm::WgradParams p){
- extern __shared__ char smem[];Native::run(p,smem);
-}
 __global__ __launch_bounds__(Seg::kThreads,1) void segmented_pair_kernel(Inputs in){
  extern __shared__ char smem[];
  const int warp=__shfl_sync(0xffffffff,threadIdx.x/32,0),lane=threadIdx.x%32;
@@ -48,8 +44,8 @@ __global__ __launch_bounds__(Seg::kThreads,1) void segmented_pair_kernel(Inputs 
 def kernel_source(block_m=256,block_n=256):
     if (block_m,block_n) not in ((256,256),(128,256),(256,128)):
         raise ValueError('Unsupported segmented wgrad tile')
-    return KERNEL_SOURCE.replace('using Seg=moe_gemm::WgradKernel<256,256,64,3,2,false>;',
-        f'using Seg=moe_gemm::WgradKernel<{block_m},{block_n},64,3,2,false>;')
+    return KERNEL_SOURCE.replace('using Seg=moe_gemm::WgradKernel<256,256,64,3,2>;',
+        f'using Seg=moe_gemm::WgradKernel<{block_m},{block_n},64,3,2>;')
 
 
 

@@ -642,3 +642,12 @@ previous kernels bitwise for the uneven and balanced test inputs.
 Each run used the same 80-pair qualification and the fixture-side shared
 expert adapter. All router hashes matched and no schedule failed the numerical
 threshold. The maximum schedule error relative to its limit was 0.77.
+
+The BF16 expert-gradient launchers use whole-tile ownership and pointer
+tables. Removing the unused stream-K scheduler and dense destination paths
+leaves the split-chunk reduction in registers. On PPU1.5 the FP32 accumulate,
+FP32 overwrite and BF16 overwrite paths reproduced the packed wheel bitwise.
+For 32,768 rows across 16 uneven experts, paired graph replays of the
+1024x2048 and 2048x512 FP32 accumulate kernels gave 0.528 and 0.304 ms
+versus 0.532 and 0.306 ms before pruning. The 13 adapter cases passed using
+the candidate sources and the packed wheel's native bindings.

@@ -259,3 +259,29 @@ def test_zero_cta_fp8_expert_scatter(header_bytes):
     assert (wire[:, :header_bytes] == 37).all()
     result = wire[:, header_bytes:].view(torch.bfloat16)[inverse.long()]
     assert torch.equal(result, (scales * (2 * k)).bfloat16()[:, None].expand_as(result))
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+def test_zero_cta_segmented_weight_gradient():
+    """Accumulate partial expert tiles once across two chunks, keeping empty experts intact."""
+    from transformer_engine.pytorch._mega_moe_ppu import segmented_wgrad
+
+    def table(experts):
+        return torch.tensor([w.data_ptr() for w in experts], device="cuda", dtype=torch.int64)
+
+    fc1 = torch.rand(3, 1024, 2048, device="cuda")
+    fc2 = torch.rand(3, 2048, 512, device="cuda")
+    ref1, ref2 = fc1.clone(), fc2.clone()
+    chunks = []
+    for offsets in ([0, 0, 127, 256], [0, 0, 63, 256]):
+        dz, x, dy, h = [
+            torch.randn(256, n, device="cuda").mul_(0.125).bfloat16() for n in (1024, 2048, 2048, 512)
+        ]
+        chunks.append((dz, x, dy, h, torch.tensor(offsets, device="cuda", dtype=torch.int32)))
+        for expert, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
+            ref1[expert].addmm_(dz[lo:hi].float().T, x[lo:hi].float())
+            ref2[expert].addmm_(dy[lo:hi].float().T, h[lo:hi].float())
+    ptr1, ptr2 = table(fc1), table(fc2)
+    segmented_wgrad.accumulate(chunks, ptr1, ptr2)
+    torch.testing.assert_close(fc1, ref1, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(fc2, ref2, rtol=1e-4, atol=1e-4)
