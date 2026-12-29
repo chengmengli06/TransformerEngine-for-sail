@@ -4,6 +4,8 @@
 
 """Check the native training adapter without starting distributed workers."""
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -60,3 +62,103 @@ def test_native_main_grad_contract(monkeypatch):
     for weight in parameters:
         assert weight.grad_added_to_main_grad
         assert torch.all(weight.main_grad == 1)
+
+
+def test_zero_cta_packaged_headers():
+    """Every transitive vendor include must resolve inside the installed package."""
+    import re
+
+    from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
+
+    assert (gemm.INCLUDE / "LICENSE").is_file()
+    for path in ("cutlass/arch/memory_ppu.h", "cute/tensor.hpp",
+                 "cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp"):
+        assert (gemm.actlize() / path).is_file(), path
+    for header in (gemm.INCLUDE / "deep_gemm").rglob("*.cuh"):
+        for filename in re.findall(r'^\s*#include [<"](deep_gemm/[^>"]+)', header.read_text(), re.M):
+            assert (gemm.INCLUDE / filename).is_file(), filename
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU required")
+def test_zero_cta_grouped_experts_without_deep_gemm(monkeypatch):
+    """Compare uneven expert batches and FP32 gradient accumulation with PyTorch."""
+    import sys
+
+    from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
+    from transformer_engine.pytorch._mega_moe_ppu import occupancy
+
+    if not Path("/usr/local/PPU_SDK/bin/hgcc").exists():
+        pytest.skip("Requires the PPU1.5 SDK")
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
+
+    def pointers(bank):
+        return torch.tensor([matrix.data_ptr() for matrix in bank], dtype=torch.int64, device="cuda")
+
+    def bf16(*shape):
+        return torch.randn(*shape, device="cuda").mul_(0.125).bfloat16()
+
+    splits = [211, 301]
+    rows = torch.tensor([0, 211, 512], dtype=torch.int32, device="cuda")
+    tiles = torch.tensor([0, 1, 3], dtype=torch.int32, device="cuda")
+    x = bf16(512, 2048)
+    w = bf16(2, 1024, 2048)
+    dy = bf16(512, 1024)
+    for transpose in (False, True):
+        a, y = (dy, torch.empty_like(x)) if transpose else (x, torch.empty_like(dy))
+        config = occupancy.gemm_config(y.size(1), a.size(1), transpose)
+        gemm.grouped_bf16(a, y, rows, tiles, pointers(w), transpose, **config)
+        expected = torch.cat([v @ (u if transpose else u.T) for v, u in zip(a.split(splits), w)])
+        torch.testing.assert_close(y, expected, atol=0.02, rtol=0.02)
+
+    dw = torch.zeros_like(w, dtype=torch.float32)
+    ref = torch.stack([a.float().T @ b.float() for a, b in zip(dy.split(splits), x.split(splits))])
+    for step in (1, 2):
+        gemm.grouped_wgrad(dy, x, dw, rows, pointers(dw), step == 2, 256, 256)
+        torch.testing.assert_close(dw, ref * step, atol=0.001, rtol=0.001)
+
+    a = x.to(torch.float8_e4m3fn)
+    b = w.to(torch.float8_e4m3fn)
+    sa = torch.rand(512, 16, device="cuda") * 0.2
+    sb = torch.rand(2, 8, 16, device="cuda") * 0.2
+    y = torch.empty_like(dy)
+    gemm.grouped_fp8(a, sa, b, sb, y, rows, None)
+    aq = a.float() * sa.repeat_interleave(128, 1)
+    bq = b.float() * sb.repeat_interleave(128, 1).repeat_interleave(128, 2)
+    expected = torch.cat([v @ u.T for v, u in zip(aq.split(splits), bq)])
+    torch.testing.assert_close(y.float(), expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("bf16_scales", [False, True], ids=["ue8m0", "bf16"])
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+def test_zero_cta_fp8_wgrad_scales(bf16_scales, monkeypatch):
+    """Exercise both compact formats with independent scales per expert and K tile."""
+    import sys
+
+    from transformer_engine.pytorch._mega_moe_ppu import blockscale_wgrad
+
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
+    experts, m, n, k = 2, 1024, 2048, 1024
+    dtype = torch.float8_e4m3fn
+
+    def operand(width, transpose_scales):
+        data = torch.randn(experts, width, k, device="cuda").clamp_(-2, 2).to(dtype)
+        scales = torch.rand(experts, width // 128, k // 128, device="cuda") * 0.2 + 0.002
+        if bf16_scales:
+            packed = scales.bfloat16()
+            decoded = packed.float()
+        else:
+            packed = (scales.log2().ceil() + 127).byte()
+            decoded = 2.0 ** (packed.float() - 127)
+        expected = data.float() * decoded.repeat_interleave(128, 1).repeat_interleave(128, 2)
+        return data, packed.mT.contiguous() if transpose_scales else packed, expected
+
+    a, sa, left = operand(m, True)
+    b, sb, right = operand(n, False)
+    output = torch.zeros(experts, m, n, device="cuda")
+    addresses = torch.tensor([t.data_ptr() for t in output], dtype=torch.int64, device="cuda")
+    offsets = torch.tensor([0, 8, 16], dtype=torch.int32, device="cuda")
+    launch = blockscale_wgrad.kernel(stages=4, a_scale_rows=128, ue8m0=not bf16_scales,
+                                    bf16_scales=bf16_scales, prefetch_main_grad=bf16_scales)
+    assert launch(a, sa, b, sb, addresses, offsets, experts, m, n, torch.cuda.current_stream()) == 0
+    expected = torch.stack([x @ y.T for x, y in zip(left, right)])
+    torch.testing.assert_close(output, expected, atol=0.003, rtol=0.005)

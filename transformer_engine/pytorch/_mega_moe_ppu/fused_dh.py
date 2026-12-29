@@ -5,14 +5,10 @@ from pathlib import Path
 
 import torch
 
-from .scatter_codegen import BASE_SHA
+
 
 
 def render(header):
-    import hashlib
-
-    if hashlib.sha256(header.encode()).hexdigest() != BASE_SHA:
-        raise ValueError("Unexpected installed DeepGEMM BF16 grouped header")
     header = header.replace(
         "  int stagger;  // cycles",
         """  const bf16* gate_up;
@@ -82,10 +78,9 @@ def render(header):
 
 @lru_cache(None)
 def kernel():
-    import deep_gemm as dg
-    from deep_gemm.jit import compiler
+    from . import grouped_gemm as compiler
 
-    include = Path(dg.__file__).parent / "include/deep_gemm/impls/bf16_grouped_cute_free.cuh"
+    include = Path(__file__).parent / "csrc/include/deep_gemm/impls/bf16_grouped_cute_free.cuh"
     source = "#define BF16_HGRTC\n" + render(include.read_text()) + r'''
 using Kernel = moe_gemm::GroupedKernel<256,256,64,64,64,3,true,true,1,true,false,true>;
 using BF = moe_gemm::bf16;
@@ -128,16 +123,11 @@ extern "C" void launch(void* x, void* table, void* rows, void* tiles,
         ("partial", torch.float32), ("dp", torch.float32), ("g", int), ("capacity", int),
         ("sms", int), ("stream", torch.cuda.Stream),
     )
-    previous = compiler.get_jit_include_dir()
-    try:
-        compiler.set_jit_include_dir("actlize_v1.0.0")
-        return compiler.build("mega_grouped_dh_swiglu", args, source)
-    finally:
-        compiler._jit_include_dir = previous
+    return compiler.build("mega_grouped_dh_swiglu", args, source)
 
 
 def dh_swiglu(gy, table, rows, tiles, z, probability):
-    import deep_gemm as dg
+    from .grouped_gemm import get_num_sms
 
     capacity = gy.size(0)
     dz = torch.empty_like(z)
@@ -147,7 +137,7 @@ def dh_swiglu(gy, table, rows, tiles, z, probability):
     if capacity:
         with torch.cuda.device(gy.device):
             code = kernel()(gy, table, rows, tiles, z, probability, dz, h, partial, dp,
-                            table.numel(), capacity, dg.get_num_sms(), torch.cuda.current_stream())
+                            table.numel(), capacity, get_num_sms(), torch.cuda.current_stream())
         if code:
             raise RuntimeError(f"Fused dH/SwiGLU launch failed with status {code}")
     return dz, dp, h

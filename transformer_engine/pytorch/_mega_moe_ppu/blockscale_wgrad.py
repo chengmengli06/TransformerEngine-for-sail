@@ -98,48 +98,39 @@ __global__ __launch_bounds__(kThreads,1) void grouped_fp8_train(
 
 
 
-def _compact_scale_mainloop(header, fused_scales, bf16_scales=False, merge_scale_runs=False):
+def _compact_scale_mainloop(header, bf16_scales=False, merge_scale_runs=False):
     """Stage compact scale products for the native FP32 promotion."""
     scale_type = "uint16_t" if bf16_scales else "uint8_t"
+    # Compact scales use the two dedicated load warps. The per-row Actlize
+    # fallback copies sizeof(float) bytes from each byte/half scale address.
+    start = header.index("  static constexpr bool IsAiuLoadSFA =")
+    header = header[:start] + "  static constexpr bool IsAiuLoadSFA = true;" + header[header.index(";", start) + 1:]
     for operand in ("SFA", "SFB"):
         argument = "A" if operand == "SFA" else "B"
         old = f"ElementScale const* ptr_scale_{argument};"
         if header.count(old) != 1:
             raise RuntimeError("Unexpected native scale argument")
         header = header.replace(old, f"{scale_type} const* ptr_scale_{argument};")
-        start = header.index(f"    gmem_tiled_copy_{operand}.desc_.template init")
+        start = header.index(f"        gmem_tiled_copy_{operand}.desc_.template init")
         end = header.index(";", start) + 1
         header = header[:start] + header[end:]
-        start = header.index(f"    auto gmem_thr_copy_{operand} =")
+        start = header.index(f"        auto gmem_thr_copy_{operand} =")
         end = header.index(";", header.index(f"partition_D(s{operand})", start)) + 1
         header = header[:start] + header[end:]
-        line = f"copy(gmem_tiled_copy_{operand}, t{operand}g{operand}(_,_,_,k_idx), t{operand}s{operand}(_,_,_,k_pipe_write));"
+        header = header.replace(f"return cute::make_tuple(0, t{operand}g{operand}, t{operand}s{operand}, 0, 0);",
+                                "return cute::make_tuple(0, 0, 0, 0, 0);")
+        line = f"copy(gmem_tiled_copy_{operand}, t{operand}g{operand}(_,_,_,k_scale_idx), t{operand}s{operand}(_,_,_,k_scale_pipe_write));"
         if header.count(line) != 1:
             raise RuntimeError("Unexpected native scale copy")
-        if fused_scales and operand == "SFA":
+        if operand == "SFA":
             header = header.replace(line, "")
-            continue
-        width = "ScaleMsPerTile" if operand == "SFA" else "ScaleNsPerTile"
-        axis = "x" if operand == "SFA" else "y"
-        header = header.replace(line, f"""
-          static_assert(ScaleKsPerTile == 1, "Expected one scale step per K tile");
-          const int lane = thread_idx % 32;
-          if (lane < {width}) {{
-            const auto& layout = mainloop_params.layout_{operand};
-            const int panel = int(blockIdx.{axis}) * {width} + lane;
-            const int64_t offset = int64_t(panel) * int(stride<0,1>(layout)) +
-                                   int64_t(k_idx) * int(stride<1,1>(layout));
-            const uint32_t code = mainloop_params.ptr_scale_{argument}[offset];
-            const uint32_t bits = code == 0 ? 0x00400000u :
-                code == 255 ? 0x7fc00000u : code << 23;
-            s{operand}(lane, 0, k_pipe_write) = __uint_as_float(bits);
-          }}""".lstrip())
-    if fused_scales:
-        header = header.replace("  struct SharedStorage\n  {", "  struct SharedStorage\n  {\n    CUTE_ALIGNAS(128) cute::array<float,128> combined;")
-        source = "    auto copy_to_tsm ="
-        if header.count(source) != 1:
-            raise RuntimeError("Unexpected native scale loader")
-        header = header.replace(source, """    static_assert(ScaleMsPerTile == 1 && ScaleNsPerTile == 2);
+        else:
+            panel_copy = line
+    header = header.replace("  struct SharedStorage\n  {", "  struct SharedStorage\n  {\n    CUTE_ALIGNAS(128) cute::array<float,128> combined;")
+    source = "    auto copy_to_tsm ="
+    if header.count(source) != 1:
+        raise RuntimeError("Unexpected native scale loader")
+    header = header.replace(source, """    static_assert(ScaleMsPerTile == 1 && ScaleNsPerTile == 2);
     float* combined = storage.combined.data();
     const int tile_count = k_tile_count;
     const auto combined_scale = [&](int column_panel, int k_index) {
@@ -166,32 +157,34 @@ def _compact_scale_mainloop(header, fused_scales, bf16_scales=False, merge_scale
       __syncthreads();
     }
 """ + source, 1)
-        if bf16_scales:
-            start_product = header.index("      const int sum = int(a) + int(b) - 127;")
-            end_product = header.index("    };\n    if (tile_count", start_product)
-            header = (header[:start_product] +
-                      "      return __uint_as_float(a << 16) * __uint_as_float(b << 16);\n" +
-                      header[end_product:])
-        start = header.index("            const auto& layout = mainloop_params.layout_SFB;")
-        stop = header.index(";", header.index("sSFB(lane, 0, k_pipe_write)", start)) + 1
-        header = header[:start] + """            sSFB(lane, 0, k_pipe_write) = tile_count <= 64
-                ? combined[lane * tile_count + k_idx] : combined_scale(lane, k_idx);""" + header[stop:]
-        for old,new in (
-            ("      copy(tCsSFA(_,_,_,make_coord(_0{}, _0{})), tCrSFA);", ""),
-            ("        copy(tCsSFA(_,_,_,make_coord(k_idx, k_pipe_read)), tCrSFA);", ""),
-            ("accumulation.scale_with_scalar(tCrSFB, tCrSFA(_0{}));", "accumulation.scale_with_scalar(tCrSFB, 1.f);"),
-        ):
-            if header.count(old) != 1:
-                raise RuntimeError("Unexpected native scale promotion")
-            header = header.replace(old, new)
+    if bf16_scales:
+        start_product = header.index("      const int sum = int(a) + int(b) - 127;")
+        end_product = header.index("    };\n    if (tile_count", start_product)
+        header = (header[:start_product] +
+                  "      return __uint_as_float(a << 16) * __uint_as_float(b << 16);\n" +
+                  header[end_product:])
+    # Only the B loader stages the combined panel products.
+    header = header.replace(panel_copy, """const int lane = thread_idx % 32;
+          if (lane < ScaleNsPerTile) {
+            sSFB(lane, 0, k_scale_pipe_write) = tile_count <= 64
+                ? combined[lane * tile_count + k_scale_idx] : combined_scale(lane, k_scale_idx);
+          }""")
+    for old,new in (
+        ("      copy(tCsSFA(_,_,_,make_coord(_0{}, _0{})), tCrSFA);", ""),
+        ("      copy(tCsSFA(_,_,_,make_coord(k_idx, k_pipe_read)), tCrSFA);", ""),
+        ("accumulation.scale_with_scalar(tCrSFB, tCrSFA(_0{}));", "accumulation.scale_with_scalar(tCrSFB, 1.f);"),
+    ):
+        if header.count(old) != 1:
+            raise RuntimeError("Unexpected native scale promotion")
+        header = header.replace(old, new)
     if merge_scale_runs:
-        old = "      auto preprocess_scale = [&]() {"
+        old = "    auto preprocess_scale = [&]() {"
         if header.count(old) != 1:
             raise RuntimeError("Unexpected native promotion setup")
         header = header.replace(old, """      int scale_index = 0;
       bool reset = true;
-      auto preprocess_scale = [&]() {""", 1)
-        old = "        clear(accumulation());"
+    auto preprocess_scale = [&]() {""", 1)
+        old = "      clear(accumulation());"
         if header.count(old) != 1:
             raise RuntimeError("Unexpected native accumulator clear")
         header = header.replace(old, "        if (reset) clear(accumulation());", 1)
@@ -208,13 +201,13 @@ def _compact_scale_mainloop(header, fused_scales, bf16_scales=False, merge_scale
 
 
 @lru_cache(None)
-def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows=1, factor_b_scale=False, ue8m0=False, fused_ue8m0_scales=False, prefetch_main_grad=False, merge_scale_runs=False, bf16_scales=False, resident_ctas=0):
-    if resident_ctas and (resident_ctas < 1 or not (fused_ue8m0_scales or bf16_scales)):
+def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows=1, factor_b_scale=False, ue8m0=False, prefetch_main_grad=False, merge_scale_runs=False, bf16_scales=False, resident_ctas=0):
+    # The pinned mainloop stages SFA using float-sized AIU copies. For
+    # compact scales, fuse the product and stage only the decoded SFB panel.
+    if resident_ctas and (resident_ctas < 1 or not (ue8m0 or bf16_scales)):
         raise ValueError("Persistent gradient blocks require preloaded compact scale products")
-    if merge_scale_runs and not (fused_ue8m0_scales or bf16_scales):
+    if merge_scale_runs and not (ue8m0 or bf16_scales):
         raise ValueError("Merging scale runs requires preloaded compact products")
-    if fused_ue8m0_scales and not ue8m0:
-        raise ValueError("Fused exponents require UE8M0 inputs")
     if ue8m0 and bf16_scales:
         raise ValueError("Select only one compact scale format")
     if (ue8m0 or bf16_scales) and (a_scale_rows != 128 or (bm, bn) != (128, 256)):
@@ -226,14 +219,11 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
     if min(bm,bn,wm,wn)<=0 or bm%wm or bn%wn:raise ValueError("Invalid native FP8 tile geometry")
     threads=(bm//wm)*(bn//wn)*32
     if not 128<=threads<=1024:raise ValueError("Qualified native FP8 training tiles require128..1024 threads")
-    # Native SDK compilation avoids mixing CUDA compatibility and native FP8
-    # headers, and works with wheels that have no Python deep_gemm.jit module.
     import ctypes,hashlib,os,re,subprocess
     if ue8m0 or bf16_scales:
         import torch
     from pathlib import Path
-    root=Path(os.environ['MEGA_MOE_FP8_INCLUDE_ROOT']).resolve()
-    if not (root/'deep_gemm/impls/fp8_gemm.cuh').is_file():raise ValueError('Invalid native FP8 include root')
+    from .grouped_gemm import INCLUDE as root, actlize
     compiler=Path('/usr/local/PPU_SDK/bin/hgcc')
     source='#define USE_HGGC\n#define USE_CLANG\n#define USE_ACWRAPPER\n'+SOURCE
     if resident_ctas:
@@ -280,7 +270,7 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
         collective = Path("cutlass/gemm/collective")
         promotion = collective / "ppu_promotion_with_scale_accumulation.hpp"
         mainloop = collective / "ppu_mma_aiu_multistage_with_scale.hpp"
-        sdk = root / "actlize_v1.0.0"
+        sdk = actlize()
         header = (sdk / promotion).read_text()
         marker = "  /// scale (multiply_add) the residue results"
         if header.count(marker) != 1:
@@ -308,6 +298,10 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
         }
 """
         promotion_call = "          accumulation.scale(tCrSFB);"
+        # TE's pinned Actlize uses a shallower indentation for this block.
+        if inplace not in header:
+            inplace = "\n".join(line[2:] for line in inplace.splitlines()) + "\n"
+            promotion_call = promotion_call[2:]
         if header.count(inplace) != 1 or header.count(promotion_call) != 1:
             raise RuntimeError("Unexpected SDK mainloop scale promotion")
         header = header.replace(inplace, "").replace(
@@ -318,14 +312,14 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
             digest.update(header.encode())
     if factor_b_scale:
         relative = Path("cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp")
-        header = (root / "actlize_v1.0.0" / relative).read_text()
+        header = (actlize() / relative).read_text()
         replacements = {
-            "          copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));": "",
+            "          copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_scale_idx), tSFBsSFB(_,_,_,k_scale_pipe_write));": "",
             "      copy(tCsSFB(_,_,_,make_coord(_0{}, _0{})), tCrSFB);": "",
-            "        copy(tCsSFB(_,_,_,make_coord(k_idx, k_pipe_read)), tCrSFB);": "",
-            "        if constexpr (ScaleMsPerTile  > 1 && ScaleNsPerTile == 1) {\n          ElementScale scale_b":
+            "      copy(tCsSFB(_,_,_,make_coord(k_idx, k_pipe_read)), tCrSFB);": "",
+            "      if constexpr (ScaleMsPerTile  > 1 && ScaleNsPerTile == 1) {\n        ElementScale scale_b":
                 "        if constexpr (false) {\n          ElementScale scale_b",
-            "          accumulation.scale(tCrSFA, tCrSFB);": "          accumulation.scale(tCrSFA);",
+            "        accumulation.scale(tCrSFA, tCrSFB);": "          accumulation.scale(tCrSFA);",
         }
         for original, replacement in replacements.items():
             if header.count(original) != 1:
@@ -335,7 +329,7 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
         digest.update(header.encode())
     if ue8m0 or bf16_scales:
         scale_headers[mainloop] = _compact_scale_mainloop(
-            scale_headers[mainloop], fused_ue8m0_scales or bf16_scales, bf16_scales, merge_scale_runs,
+            scale_headers[mainloop], bf16_scales, merge_scale_runs,
         )
         if resident_ctas:
             header = scale_headers[mainloop]
@@ -367,7 +361,7 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
                         header.parent.mkdir(parents=True, exist_ok=True)
                         header.write_text(contents)
                     command.append('-I'+str(overlay))
-                command.extend(('-I'+str(root), '-I'+str(root/'actlize_v1.0.0')))
+                command.extend(('-I'+str(root), '-I'+str(actlize()), '-I'+str(actlize().parent)))
                 for flag in llvm:
                     command.extend(('-Xllvm', flag))
                 with (cache/'build.log').open('w') as log:

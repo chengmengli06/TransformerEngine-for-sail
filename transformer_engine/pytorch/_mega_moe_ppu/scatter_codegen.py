@@ -1,9 +1,6 @@
-"""Derive a scatter epilogue from the exact installed optimized DeepGEMM header."""
-import hashlib
-BASE_SHA='4b1bcfe5e6fadca9ffc26be449ebfd2b31a45cfe7726e0d598b7ac8ef2e13f67'
+"""Scatter epilogue for the bundled BF16 grouped kernel."""
 
 def render(text):
-    if hashlib.sha256(text.encode()).hexdigest()!=BASE_SHA:raise ValueError('Unexpected optimized DeepGEMM grouped header')
     text=text.replace('  int stagger;  // cycles','  int const* D_rows;\n  int D_stride;\n  int stagger;  // cycles',1)
     begin=text.index('  static __device__ __forceinline__ void store(char* stage')
     end=text.index('\n};',begin)

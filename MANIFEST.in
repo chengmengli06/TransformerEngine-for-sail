@@ -3,3 +3,7 @@ recursive-include transformer_engine/common/cmake *.cmake
 recursive-include build_tools *.py *.txt
 
 recursive-include transformer_engine/pytorch/_mega_moe_ppu/csrc *.cu *.cuh *.h
+include transformer_engine/pytorch/_mega_moe_ppu/csrc/include/LICENSE
+include 3rdparty/actlize/LICENSE.txt
+recursive-include 3rdparty/actlize/include *
+recursive-include 3rdparty/actlize/tools/util/include *

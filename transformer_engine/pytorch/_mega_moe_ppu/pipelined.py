@@ -23,7 +23,7 @@ def enqueue(output, input, group, stream, ready=None):
 
 
 def expert_wgrad(dy, x, rows, out, pointers, accumulate):
-    import deep_gemm as dg
+    from .grouped_gemm import grouped_wgrad
     from .occupancy import wgrad_config
 
     config = wgrad_config(
@@ -31,7 +31,7 @@ def expert_wgrad(dy, x, rows, out, pointers, accumulate):
     )
     with torch.cuda.device(x.device):
         torch.cuda.current_blas_handle()
-        dg.k_grouped_bf16_wgrad(dy, x, out, rows, Dtab=pointers, accumulate=accumulate, **config)
+        grouped_wgrad(dy, x, out, rows, pointers, accumulate, **config)
 
 
 @lru_cache(maxsize=512)
@@ -63,7 +63,7 @@ def poison_tail(x, rows):
 
 
 def gemm(x, w, rows, tiles, pointers, transpose=False):
-    import deep_gemm as dg
+    from .grouped_gemm import grouped_bf16
 
     n, k = (w.shape[2], w.shape[1]) if transpose else w.shape[1:]
     out = torch.empty((x.shape[0], n), device=x.device, dtype=x.dtype)
@@ -76,7 +76,5 @@ def gemm(x, w, rows, tiles, pointers, transpose=False):
         config["cont"] = True
     with torch.cuda.device(x.device):
         torch.cuda.current_blas_handle()
-        dg.m_grouped_bf16_nt_cute_free(
-            x, w[0], out, rows, tiles, Wtab=pointers, trans_b=transpose, **config
-        )
+        grouped_bf16(x, out, rows, tiles, pointers, transpose, **config)
     return out

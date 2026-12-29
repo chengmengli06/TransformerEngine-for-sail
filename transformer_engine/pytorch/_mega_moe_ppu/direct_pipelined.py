@@ -1303,13 +1303,13 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 dx_producer = _routed_dx_stream(dy.device, priority)
                 dx_producer.wait_stream(main)
             if bf16_dx:
-                import deep_gemm as dg
+                from .grouped_gemm import get_num_sms
                 from .fused_return import extension as return_extension
 
                 outgoing = return_workspace.outgoing[i].view(size, stride)
                 inverse = saved[i * width + 6]
                 return_extension().scatter(
-                    dz, w1[0], t1, rows, tiles, outgoing, inverse, True, dg.get_num_sms(), dense_payload=True,
+                    dz, w1[0], t1, rows, tiles, outgoing, inverse, True, get_num_sms(), dense_payload=True,
                 )
             elif ctx.fp8_scatter:
                 from .fp8_scatter import return_wire
@@ -1339,12 +1339,12 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 outgoing = ext.backward_pack(dx, dp, mapping, output)
             elif coalesced:
                 from .fused_return import extension as return_extension
-                import deep_gemm as dg
+                from .grouped_gemm import get_num_sms
 
                 scatter = return_extension()
                 outgoing = return_workspace.outgoing.view(chunks * size, stride)
                 inverse = scatter.prepare_coalesced(mapping, dp, outgoing, i, size // ctx.group.size())
-                scatter.scatter(dz,w1[0],t1,rows,tiles,outgoing,inverse,True,dg.get_num_sms(),coalesced=True)
+                scatter.scatter(dz,w1[0],t1,rows,tiles,outgoing,inverse,True,get_num_sms(),coalesced=True)
             elif ctx.fused_return:
                 from .fused_return import return_wire
                 outgoing=return_wire(dz,w1[0],t1,rows,tiles,dp,mapping,transpose=True,

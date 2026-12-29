@@ -579,6 +579,11 @@ close_zero_cta_workspaces()
 ```
 
 The native training path uses the PPU runtime's PCCL exchange libraries,
-DeepGEMM headers and SwiGLU backend. FP8 uses a separate UE8M0 or BF16 scale
+the TurboX SwiGLU backend and the PPU SDK compiler. Zero-CTA now builds grouped
+GEMMs from a bundled MIT-licensed subset of DeepGEMM (see
+`transformer_engine/pytorch/_mega_moe_ppu/csrc/include/LICENSE`). It uses the
+Actlize submodule in a source checkout and ships those headers in the wheel.
+This removes the external DeepGEMM package, header-path configuration and
+installed-header hash checks. FP8 uses a separate UE8M0 or BF16 scale
 per token per 128 channels and 128×128 expert weight blocks. The tuned training
 schedule uses FP8 FC1 weight gradients and BF16 FC2 weight gradients.

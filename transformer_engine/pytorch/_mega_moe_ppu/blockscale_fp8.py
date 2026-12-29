@@ -57,8 +57,8 @@ def linear(x, weight, rows, mapping, probabilities=None):
 
 def fc2_config(rows, experts, n, k):
     if (n, k) == (2048, 512) and rows >= experts * 1024:
-        from deep_gemm import get_num_sms
-        from deep_gemm.jit_kernels.gemm_fp8 import get_smem_config
+        from .grouped_gemm import get_num_sms
+        from .grouped_gemm import get_smem_config
 
         return (get_num_sms(), 64, 128, 128, 32, 64, 2,
                 get_smem_config(2, k, 64, 128, 128))
@@ -66,7 +66,6 @@ def fc2_config(rows, experts, n, k):
 
 
 def matmul(activations, weight, rows, mapping, packed_activation_scales=None):
-    import deep_gemm
 
     x, scales = activations
     if x.size(0) and scales.stride(0) == 0:
@@ -76,9 +75,8 @@ def matmul(activations, weight, rows, mapping, packed_activation_scales=None):
     experts, n, k = weight[0].shape
     output = x.new_empty((x.size(0), n), dtype=torch.bfloat16)
     config = fc2_config(x.size(0), experts, n, k)
-    deep_gemm.m_grouped_fp8_gemm_nt_nopad(
-        tuple(activations), tuple(weight), output, mapping, rows.diff(), configs=config,
-    )
+    from .grouped_gemm import grouped_fp8
+    grouped_fp8(x, scales, *weight, output, rows, config)
     return output
 
 
@@ -174,7 +172,6 @@ def launch_weight_gradient(a, sa, b, sb, table, offsets, m, n, scale_rows, strea
             resident_ctas = 0
     launch = kernel(stages=5 if vendor_schedule else 4, vendor_schedule=vendor_schedule,
                     a_scale_rows=scale_rows, factor_b_scale=factor_b_scale, ue8m0=packed_scales,
-                    fused_ue8m0_scales=packed_scales and os.environ.get("MEGA_MOE_FP8_FUSE_UE8M0_SCALES") == "1",
                     prefetch_main_grad=prefetch_main_grad, bf16_scales=bf16_scales, resident_ctas=resident_ctas,
                     merge_scale_runs=(packed_scales or bf16_scales) and os.environ.get("MEGA_MOE_FP8_MERGE_SCALE_RUNS") == "1")
     status = launch(a, sa, b, sb, table, offsets, table.numel(), m, n, stream)

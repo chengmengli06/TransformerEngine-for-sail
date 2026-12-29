@@ -2,13 +2,12 @@
 
 import fcntl
 import hashlib
-import os
+from torch.utils.cpp_extension import get_default_build_root
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 
-BASE_SHA = "6e691859276b8581ded8b74429f72f9072e8ab3a576434595a0e3b9e9e3baf24"
 
 SCATTER = """
       // Preserve the stock FP8 epilogue's pairs of adjacent accumulator
@@ -55,12 +54,9 @@ SCATTER = """
 
 @lru_cache(None)
 def scatter_header(dense_payload=False):
-    import deep_gemm
 
-    original = Path(deep_gemm.__file__).parent / "include/deep_gemm/impls/fp8_gemm.cuh"
+    original = Path(__file__).parent / "csrc/include/deep_gemm/impls/fp8_gemm.cuh"
     contents = original.read_text()
-    if hashlib.sha256(contents.encode()).hexdigest() != BASE_SHA:
-        raise ValueError("Unexpected DeepGEMM FP8 header for scatter")
     marker = "// update params.epilogue for ptrC and ptrD"
     pieces = contents.split(marker)
     if len(pieces) != 3:
@@ -71,7 +67,7 @@ def scatter_header(dense_payload=False):
         end = pieces[i].index(");", end) + 2
         pieces[i] = epilogue + pieces[i][end:]
     generated = "".join(pieces)
-    directory = (Path(os.environ["TORCH_EXTENSIONS_DIR"]) / "mega_moe_fp8_scatter").resolve()
+    directory = (Path(get_default_build_root()) / "mega_moe_fp8_scatter").resolve()
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / ("fp8_scatter_dense_payload.cuh" if dense_payload else "fp8_scatter.cuh")
     with (directory / "header.lock").open("w") as lock:
@@ -83,7 +79,7 @@ def scatter_header(dense_payload=False):
 
 @lru_cache(None)
 def kernel(n, k, experts, config, dense_payload=False):
-    from deep_gemm.jit import compiler
+    from . import grouped_gemm as compiler
 
     _, bm, bn, bk, wm, wn, stages, smem = config
     header, digest = scatter_header(dense_payload)
@@ -110,18 +106,12 @@ extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* invers
         ("counts", torch.int32), ("tiles", torch.int32),
         ("m", int), ("sms", int), ("stream", torch.cuda.Stream),
     )
-    previous = compiler.get_jit_include_dir()
-    try:
-        compiler.set_jit_include_dir("actlize_v1.0.0")
-        return compiler.build(f"mega_scatter_gemm_fp8_{n}_{k}_{experts}_{bm}_{bn}_{stages}", args, source)
-    finally:
-        compiler._jit_include_dir = previous
+    return compiler.build(f"mega_scatter_gemm_fp8_{n}_{k}_{experts}_{bm}_{bn}_{stages}", args, source)
 
 
 def return_wire(activations, weight, rows, mapping, probability, inverse=None, output=None, prepare_header=True,
                 expanded_output=False, reserve_sms=0, dense_payload=False, grid=None, config=None):
-    from deep_gemm.jit_kernels.m_grouped_gemm_fp8 import GemmType, get_best_configs, get_num_sms, ceil_div
-    from deep_gemm.jit_kernels.utils import get_col_major_tma_aligned_tensor
+    from .grouped_gemm import get_num_sms, ceil_div, column_scales, fp8_config
     from .blockscale_fp8 import fc2_config
     from .fused_return import extension
 
@@ -150,8 +140,7 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
         if config is None:
             config = fc2_config(m, experts, n, k)
             if config is None:
-                config = get_best_configs(ceil_div(m, experts), n, k, experts, get_num_sms(),
-                                          gemm_type=GemmType.GroupedNoPad)
+                config = fp8_config(m, experts, n, k)
         sms, bm, *_ = config
         if grid is not None:
             if not 0 < grid <= 4 * get_num_sms():
@@ -163,6 +152,6 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
         block_info = torch.empty((experts + ceil_div(m + 1 - experts, bm)) * 4,
                                  dtype=torch.int32, device=rows.device)
         launch = kernel(n, k, experts, (*config[:-1], tuple(config[-1])), dense_payload)
-        launch(a, get_col_major_tma_aligned_tensor(sa), b, sb, wire, inverse, rows.diff(), block_info, m, sms,
+        launch(a, column_scales(sa), b, sb, wire, inverse, rows.diff(), block_info, m, sms,
                torch.cuda.current_stream(a.device))
     return wire, inverse

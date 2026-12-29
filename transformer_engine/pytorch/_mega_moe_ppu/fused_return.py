@@ -1,27 +1,26 @@
-"""Experimental pinned-DeepGEMM scatter output; not enabled in training."""
+"""Scatter expert outputs into the Zero-CTA return buffer."""
 from functools import lru_cache
 from pathlib import Path
-import hashlib,os,fcntl
+import hashlib,fcntl
 import torch
-from .scatter_codegen import render,BASE_SHA
+from .scatter_codegen import render
 from collections import Counter
 INFO={}
 CALLS=Counter()
 
 @lru_cache(None)
 def extension():
-    import deep_gemm
-    from torch.utils.cpp_extension import load
-    include=Path(deep_gemm.__file__).parent/'include'
+    from torch.utils.cpp_extension import load, get_default_build_root
+    include=Path(__file__).parent/'csrc/include'
     original=include/'deep_gemm/impls/bf16_grouped_cute_free.cuh'
     generated=render(original.read_text())
-    directory=(Path(os.environ["TORCH_EXTENSIONS_DIR"]) / "mega_moe_fused_return_generated").resolve()
+    directory=(Path(get_default_build_root()) / "mega_moe_fused_return_generated").resolve()
     directory.mkdir(parents=True,exist_ok=True)
     target=directory/'grouped_scatter.cuh'
     with (directory/'header.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         if not target.exists() or target.read_text()!=generated:target.write_text(generated)
-    INFO.update(base_header_sha256=BASE_SHA,generated_header_sha256=hashlib.sha256(generated.encode()).hexdigest())
+    INFO.update(generated_header_sha256=hashlib.sha256(generated.encode()).hexdigest())
     layout=load(name='mega_moe_fused_return_layout_cuda',sources=[str(Path(__file__).parent/'csrc/fused_return.cu')],
         extra_cuda_cflags=['-O3','-no-simt'],verbose=False)
     return ScatterExtension(layout,target)
@@ -43,7 +42,7 @@ class ScatterExtension:
         if bm not in (128,256) or bn not in (64,128,256) or st not in (2,3,4) or ctas not in (1,2) or overlap not in (0,1) or fullpro not in (0,1):raise ValueError('Unsupported scatter launch configuration')
         key=(transpose,config,dense_payload)
         if key in self.kernels:return self.kernels[key]
-        from deep_gemm.jit import compiler
+        from . import grouped_gemm as compiler
         k=1024 if transpose else 512
         header_bytes = 0 if dense_payload else 16
         stride_bf16 = 2048 + header_bytes // 2
@@ -61,11 +60,7 @@ extern "C" void launch(void* x,void* table,void* rows,void* tiles,void* wire,voi
 }}
 '''
         args=(('x',torch.bfloat16),('table',torch.int64),('rows',torch.int32),('tiles',torch.int32),('wire',torch.uint8),('inverse',torch.int32),('g',int),('sms',int),('stream',torch.cuda.Stream))
-        previous=compiler.get_jit_include_dir()
-        try:
-            compiler.set_jit_include_dir('actlize_v1.0.0')
-            kernel=compiler.build(('mega_scatter_dx' if transpose else 'mega_scatter_down')+('_dense' if dense_payload else '')+'_'+'_'.join(map(str,config)),args,code)
-        finally:compiler._jit_include_dir=previous
+        kernel=compiler.build(('mega_scatter_dx' if transpose else 'mega_scatter_down')+('_dense' if dense_payload else '')+'_'+'_'.join(map(str,config)),args,code)
         self.kernels[key]=kernel
         return kernel
 
@@ -93,7 +88,7 @@ def return_wire(x,weight,table,rows,tiles,probability,mapping,transpose=False,in
     """Exact pinned matrix result stored directly in the return wire layout."""
     if os.environ.get('MEGA_MOE_GEMM_PRESET','default')!='default':
         raise ValueError('Scatter epilogue requires qualified default GEMM configuration')
-    import deep_gemm as dg
+    from .grouped_gemm import get_num_sms
     ext=extension()
     if inverse is None:
         wire,inverse,ok=ext.prepare(mapping,probability,rows,2048,output)
@@ -101,6 +96,6 @@ def return_wire(x,weight,table,rows,tiles,probability,mapping,transpose=False,in
     else:
         # This exact map/inverse pair was validated in forward and saved by autograd.
         wire=ext.prepare_cached(mapping,probability,output)
-    ext.scatter(x,weight,table,rows,tiles,wire,inverse,transpose,dg.get_num_sms())
+    ext.scatter(x,weight,table,rows,tiles,wire,inverse,transpose,get_num_sms())
     CALLS['dx' if transpose else 'down']+=1
     return (wire,inverse) if return_inverse else wire
