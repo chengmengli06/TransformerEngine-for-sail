@@ -10,6 +10,8 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
+from ._mega_moe_zero_cta import _active, _select_window, _Window
+
 
 @dataclass
 class _RoutePlan:
@@ -19,16 +21,20 @@ class _RoutePlan:
     slots: torch.Tensor
     tokens: int
     topk: int
+    window: Optional[_Window] = None
 
     def to_experts(self, values):
-        return _exchange(values, self.group, self.send_counts, self.recv_counts)
+        return _exchange(values, self.group, self.send_counts, self.recv_counts, self.window)
 
 
-def _exchange(values, group, send_counts, recv_counts):
+def _exchange(values, group, send_counts, recv_counts, window=None):
     if group is None:
         return values
     output = values.new_empty((sum(recv_counts), *values.shape[1:]))
-    dist.all_to_all_single(output, values.contiguous(), recv_counts, send_counts, group)
+    values = values.contiguous()
+    if window is not None and window.exchange(values, output, send_counts, recv_counts):
+        return output
+    dist.all_to_all_single(output, values, recv_counts, send_counts, group)
     return output
 
 
@@ -61,6 +67,12 @@ def make_route_plan(x, ids, num_local_experts, group, peer_fields=()):
         payload = [x.size(1), int(x.dtype == torch.float16)]
         fields = send.new_tensor([*payload, *peer_fields]).expand(world, -1)
         metadata = torch.cat((metadata, fields), dim=1)
+        # The busiest source-destination pair bounds both dispatch and its
+        # transpose. Exchange each sender's maximum with every rank, including
+        # idle ones, so overflow selects the same collective on all peers.
+        window = _active.get(group) if world == 32 and not peer_fields else None
+        if window is not None:
+            metadata = torch.cat((metadata, send.amax().expand(world, 1)), dim=1)
         incoming = torch.empty_like(metadata)
         dist.all_to_all_single(incoming, metadata, group=group)
         counts = torch.cat((send[:, None], incoming), dim=1).tolist()
@@ -71,7 +83,13 @@ def make_route_plan(x, ids, num_local_experts, group, peer_fields=()):
         if any(c[4:6] != payload for c in counts):
             raise ValueError("Expert-parallel input width and dtype must match on every rank")
         plan = _RoutePlan(
-            group, [c[0] for c in counts], [c[1] for c in counts], slots, tokens, topk
+            group,
+            [c[0] for c in counts],
+            [c[1] for c in counts],
+            slots,
+            tokens,
+            topk,
+            _select_window(window, counts),
         )
         experts = experts % num_local_experts
         peer_metadata = [row[6:] for row in counts] if peer_fields else []
@@ -93,7 +111,7 @@ def dispatch(x, ids, probs, num_local_experts, ep_group_name):
 
 def return_routes(local_values, plan):
     """Restore [R,...] to source [T,K,...], filling unused slots with zero."""
-    returned = _exchange(local_values, plan.group, plan.recv_counts, plan.send_counts)
+    returned = _exchange(local_values, plan.group, plan.recv_counts, plan.send_counts, plan.window)
     output = returned.new_zeros((plan.tokens * plan.topk, *returned.shape[1:]))
     output.index_copy_(0, plan.slots, returned)
     return output.view(plan.tokens, plan.topk, *returned.shape[1:])

@@ -516,6 +516,86 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 python qa/L0_pytorch_mega_moe_rtc/verify_ep16.py qwen-ep16.json
 ```
 
+### Opt-in EP32 Zero-CTA payload exchange (experimental)
+
+For eager BF16 MegaMoE on 32 M890P PPUs in one PCCL LSA team, the variable-split
+fallback can move hidden-state packets using a symmetric receive window. The
+default path is unchanged. This is a transport experiment, independent of the
+fused EP8/EP16 kernels. It does not add FP8 compute, deduplicate tokens across
+experts or fuse the shared expert.
+
+Build the optional helper separately on every worker (or once on a shared
+path for identical workers). It is outside the TE wheel. Use the PPU SDK with
+PCCL 2.2 device headers, Python and pybind11 from the TE environment.
+Run from the repository root with the SDK environment sourced.
+
+```bash
+set -euo pipefail
+PCCL_HOME=${PCCL_HOME:-/usr/local/pccl}
+mkdir -p build/zero-cta
+hgcc -std=c++17 -arch=ppu_15 -shared -Xcompiler -fPIC \
+    -I"$PCCL_HOME/include" $(python -m pybind11 --includes) \
+    benchmarks/gemm/mega_moe_zero_cta.cu -L"$PCCL_HOME/lib" -lpccl \
+    -o build/zero-cta/_te_pccl_zero_cta.so
+export PYTHONPATH="$PWD/build/zero-cta:${PYTHONPATH:-}"
+export LD_LIBRARY_PATH="$PCCL_HOME/lib:${LD_LIBRARY_PATH:-}"
+python -c "import _te_pccl_zero_cta"
+```
+
+Use a TE build from this checkout. Select the local device before entering
+the context and use the same communicator, shape and operation order on
+all ranks. Put the collective context around the training loop, outside the measured step. Finish backward before leaving the context.
+
+```python
+from transformer_engine.pytorch import bf16_mega_moe
+from transformer_engine.pytorch._mega_moe_zero_cta import zero_cta_transport
+
+with zero_cta_transport(ep_group, hidden_size=2048, rows_per_peer=10240):
+    for x, expert_ids, routing_weights, dy in batches:
+        y = bf16_mega_moe(x, expert_ids, routing_weights, fc1, fc2, ep_group=ep_group)
+        y.backward(dy)
+```
+
+* Use eager execution with a single issuing thread and identical EP group
+  membership throughout the context. Do not capture or compile the context.
+  Collective setup rejects missing extensions and incompatible window sizes.
+  The native communicator requires device API support and one LSA team.
+* The local registered payload is `32 * rows_per_peer * hidden_size * 2` bytes
+  on each device (1.25 GiB in this example), plus runtime and communicator
+  storage. Width must be a positive multiple of 128. Count **routed rows**
+  per ordered rank pair after removing dropped slots, including duplicates.
+  If any sender overflows, the route plan selects ordinary split all-to-all on
+  every rank. No tokens are truncated. Scalar weights, IDs and count metadata
+  stay on the existing process group.
+* Each producer writes only its live rows into its own slot at each peer.
+  A local copy then collects those prefixes in process-group order. The same
+  window handles X, expert output, dY and dX. Live rows use device-to-device DMA
+  requests in place of payload copy kernels. Two single-warp control kernels order reuse and
+  publication. This implementation serializes copies on the current stream.
+  It makes no claim about overlap or speedup.
+* Enter and leave on all ranks together, before destroying the process group.
+  Construction of the PCCL communicator and window is collective. If a rank
+  fails in a collective, terminate the worker group and restart. Retrying
+  independently after a partial transfer can deadlock peers.
+
+On a four-worker DLC allocation, run the following once per worker with
+the same rendezvous address and eight local devices per worker. The test
+compares the public forward and input, gate and expert-weight gradients
+to the stock fallback, including a rank with no sends, a hot peer, duplicate
+slots, dropped routes, an empty batch of routes, and collective teardown.
+
+```bash
+python -m torch.distributed.run --nnodes=4 --nproc-per-node=8 --node-rank="$RANK" \
+    --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+    tests/pytorch/test_mega_moe_zero_cta.py
+```
+
+Before enabling this for any production measurement, profile transfer
+activity and confirm copy-engine execution on the target driver. Compare
+full forward and backward with the same routes, stream dependencies,
+weights and warm-up. Include the two control kernels and the local copy.
+Record allocation sizes and exit codes on every rank.
+
 ## 890P performance CI for pull requests
 
 The RTC GroupGemm gate, MegaMoE EP8 replay and Qwen EP16 replay use the same
