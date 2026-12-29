@@ -604,3 +604,25 @@ their stores at compile time. This eliminates runtime rewriting of BF16 and
 FP8 headers. On PPU, the staged BF16 scatter preserved both permutations and
 packet headers and the SwiGLU adjoint matched autograd. FP8 scatter preserved
 the 16-byte header and matched the headerless path with empty experts.
+
+The smaller wheel at c95d2c8 passed all 12 adapter cases using its packaged
+headers on the PPU host. For the same complete EP8 replay, timings below
+are milliseconds per layer. The first and second runs of each wheel were
+separate processes. Every replay qualified all schedules. The router hashes
+matched on all eight ranks. The first slim run had a longer quantize_wgrad
+interval on the overlapping stream in the captured profile (1.203 vs 0.325 ms
+on repeat). This interval includes contention and the profile alone cannot
+attribute it to a change in arithmetic.
+
+| Wheel | BF16 | FP8 UE8M0 | FP8 BF16 scales |
+|---|---:|---:|---:|
+| Parent first | 15.166 | 14.713 | 14.694 |
+| Smaller first | 15.251 | 15.226 | 15.219 |
+| Smaller repeat | 15.173 | 14.661 | 14.674 |
+| Parent repeat | 15.156 | 14.689 | 14.684 |
+
+The BF16 output and input gradients matched on the two repeated runs. Sampled
+expert weight gradients varied across runs, including two runs of the parent
+wheel. The largest sampled relative L2 difference on the repeat was 0.054
+for expert weights. Check the numerical tolerances and schedule controls
+before using these numbers as a performance reference.
