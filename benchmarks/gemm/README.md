@@ -535,7 +535,7 @@ PCCL_HOME=${PCCL_HOME:-/usr/local/pccl}
 mkdir -p build/zero-cta
 hgcc -std=c++17 -arch=ppu_15 -shared -Xcompiler -fPIC \
     -I"$PCCL_HOME/include" $(python -m pybind11 --includes) \
-    benchmarks/gemm/mega_moe_zero_cta.cu -L"$PCCL_HOME/lib" -lpccl \
+    transformer_engine/pytorch/csrc/mega_moe_zero_cta.cu -L"$PCCL_HOME/lib" -lpccl \
     -o build/zero-cta/_te_pccl_zero_cta.so
 export PYTHONPATH="$PWD/build/zero-cta:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="$PCCL_HOME/lib:${LD_LIBRARY_PATH:-}"
