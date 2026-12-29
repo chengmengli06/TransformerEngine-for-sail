@@ -102,7 +102,7 @@ class _ClampedFallback(torch.autograd.Function):
     """Variable-split routing with BF16 grouped projections and a separate Triton activation."""
 
     @staticmethod
-    def forward(ctx, x, ids, probs, group, limit, scale_format, *weights):
+    def forward(ctx, x, ids, probs, group, limit, *weights):
         from ._mega_moe_train import _save_activation
 
         n = len(weights) // 2
@@ -110,18 +110,10 @@ class _ClampedFallback(torch.autograd.Function):
             x, probs, offsets, order, plan = _pack(x, ids, probs, n, group)
             offsets = offsets.long()
             experts = _GroupedExperts(offsets)
-            project = experts.project
-            if scale_format is not None:
-                from .triton.mega_moe_fp8 import project as fp8_project
-
-                def project(values, matrices):
-                    return fp8_project(values, matrices, offsets, scale_format)
-
-            z = project(x, weights[:n])
+            z = experts.project(x, weights[:n])
             y = x.new_empty((x.size(0), weights[n].size(1)))
             _save_activation(z, probs, None, y, clamp_value=limit)
-            routed = project(y, weights[n:])
-            ctx.scale_format = scale_format
+            routed = experts.project(y, weights[n:])
             ctx.plan, ctx.limit = plan, limit
             ctx.save_for_backward(x, z, y, probs, offsets, order, *weights)
             return tex.mega_moe_combine(_restore(routed, order, plan))
@@ -140,15 +132,7 @@ class _ClampedFallback(torch.autograd.Function):
             received = redispatch(dy[:, None, :].expand(-1, plan.topk, -1), plan)
             routed = received.index_select(0, order)
             experts = _GroupedExperts(offsets.contiguous())
-
-            def gradients(values, grad, matrices):
-                if ctx.scale_format is not None:
-                    from .triton.mega_moe_fp8 import gradients as fp8_gradients
-
-                    return fp8_gradients(values, grad, matrices, offsets, ctx.scale_format)
-                return experts.project(grad, matrices, backward=True), None
-
-            dh, dw2 = gradients(y, routed, w2)
+            dh = experts.project(routed, w2, backward=True)
             z, probs = z.contiguous(), probs.contiguous()
             dz, dp = torch.empty_like(z), torch.empty_like(probs)
             if z.numel():
@@ -159,13 +143,12 @@ class _ClampedFallback(torch.autograd.Function):
                 )
             else:
                 dp.zero_()
-            dx, dw1 = gradients(x, dz, w1)
+            dx = experts.project(dz, w1, backward=True)
             dx = tex.mega_moe_combine(_restore(dx, order, plan))
             dp = _restore(dp, order, plan)
-            if ctx.scale_format is None:
-                dw2 = experts.wgrad(y, routed, w2)
-                dw1 = experts.wgrad(x, dz, w1)
-            return dx, None, dp, None, None, None, *dw1, *dw2
+            dw2 = experts.wgrad(y, routed, w2)
+            dw1 = experts.wgrad(x, dz, w1)
+            return dx, None, dp, None, None, *dw1, *dw2
 
 
 def _rtc_forward(
@@ -290,7 +273,6 @@ def _run_mega_moe(
     forward,
     situ=False,
     clamp_value=0.0,
-    scale_format=None,
 ):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
@@ -316,15 +298,6 @@ def _run_mega_moe(
             raise ValueError("FC1 and FC2 weights must have shapes [2I,H] and [H,I]")
         if any(w.dtype != dtype or w.device != x.device for w in (w1, w2)):
             raise ValueError("expert weights must have the same dtype and device as x")
-    if scale_format is not None:
-        if scale_format not in ("ue8m0", "bf16"):
-            raise ValueError("scale_format must be ue8m0 or bf16")
-        if not hidden or not intermediate or hidden % 128 or intermediate % 128:
-            raise ValueError("FP8 requires positive hidden and intermediate widths divisible by 128")
-        group = "" if ep_group is None else ep_group.group_name
-        return _ClampedFallback.apply(
-            x, expert_ids, routing_weights, group, 0.0, scale_format, *fc1_weights, *fc2_weights
-        )
     peer_mode = 0
     if (
         not torch.compiler.is_compiling()
@@ -407,7 +380,7 @@ def _run_mega_moe(
     if clamp_value:
         group = "" if ep_group is None else ep_group.group_name
         return _ClampedFallback.apply(
-            x, expert_ids, routing_weights, group, clamp_value, None, *fc1_weights, *fc2_weights
+            x, expert_ids, routing_weights, group, clamp_value, *fc1_weights, *fc2_weights
         )
     if situ:
         raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
@@ -525,28 +498,6 @@ def bf16_mega_moe(
         ep_group,
         torch.bfloat16,
         _bf16_forward,
-    )
-
-
-def fp8_mega_moe(
-    x: Tensor,
-    expert_ids: Tensor,
-    routing_weights: Tensor,
-    fc1_weights: Sequence[Tensor],
-    fc2_weights: Sequence[Tensor],
-    *,
-    ep_group: Optional[torch.distributed.ProcessGroup] = None,
-    scale_format: str = "ue8m0",
-) -> Tensor:
-    """Eager SwiGLU with E4M3 projections and per-token scaled gradients.
-
-    Inputs follow bf16_mega_moe. Each token has a separate scale per 128 channels.
-    Weights use 128x128 blocks. Select "ue8m0" or "bf16" on every rank.
-    Routing and Zero-CTA payloads stay BF16. Both widths must be multiples of 128.
-    """
-    return _run_mega_moe(
-        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group,
-        torch.bfloat16, None, scale_format=scale_format,
     )
 
 
