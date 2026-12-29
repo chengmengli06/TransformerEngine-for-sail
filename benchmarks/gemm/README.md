@@ -685,3 +685,26 @@ timing arms can select different kernel schedules, so compare like schedules.
 The EP8 overlay run uses the PR #87 wheel for the rest of TE. The target
 checkout uses GroupedLinear's fused gradient hook when the dummy gradient
 helper is unavailable.
+
+#### EP8 16K qualification of the native training overlay
+
+The 2026-12-29 single-node run used eight PPUs and 16,384 balanced tokens per
+rank, two chunks, top-8 of 256, full shared branch, eager backward and saved FC1.
+Each arm used four repeats with 80 paired measurements per schedule. Times
+are medians in milliseconds. The first pass ran standalone before TE. The
+warm-cache pass reversed that order. The standalone and port arms were
+separate processes, with the three precision schedules interleaved per arm.
+
+| Precision | First standalone / TE | Warm standalone / TE | Warm TE forward / backward |
+| --- | ---: | ---: | ---: |
+| BF16 | 14.908 / 15.050 | 14.936 / 14.918 | 6.716 / 8.202 |
+| FP8 UE8M0 | 14.656 / 15.215 | 14.674 / 14.811 | 6.241 / 8.580 |
+| FP8 BF16 scales | 14.648 / 14.957 | 14.672 / 14.814 | 6.233 / 8.574 |
+
+Rank fixture digests matched. Across 560 sampled tensors per comparison the
+sampled outputs and input gradients were identical. The largest sampled
+cross-run parameter gradient relative L2 was 0.05421. In the second run the
+maximum sampled relative L2 against each arm's BF16 control was 0.07511 versus
+0.07427 for UE8M0 and 0.07230 versus 0.07203 for BF16 scales (standalone
+versus TE). The warm port still took about 1% longer in both FP8 arms. This
+overlay result leaves performance parity and full-wheel validation open.
