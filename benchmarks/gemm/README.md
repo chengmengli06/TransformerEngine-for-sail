@@ -651,3 +651,22 @@ For 32,768 rows across 16 uneven experts, paired graph replays of the
 1024x2048 and 2048x512 FP32 accumulate kernels gave 0.528 and 0.304 ms
 versus 0.532 and 0.306 ms before pruning. The 13 adapter cases passed using
 the candidate sources and the packed wheel's native bindings.
+
+At d2edd38 the freshly built wheel passed all 13 tests. With the same fixture
+and routing, both occurrences of the 80-pair EP8 replay passed all schedule
+controls. All eight rank routing hashes matched the parent. The table gives
+median device times in milliseconds. Each scale format uses its fastest
+qualifying schedule in that run. A median total need not equal the individual
+phase medians.
+
+| Precision | First F / B | First total | Repeat F / B | Repeat total |
+|---|---:|---:|---:|---:|
+| BF16 | 6.760 / 8.419 | 15.176 | 6.785 / 8.424 | 15.216 |
+| FP8 UE8M0 | 6.245 / 8.440 | 14.707 | 6.244 / 8.440 | 14.679 |
+| FP8 BF16 scales | 6.246 / 8.440 | 14.703 | 6.247 / 8.437 | 14.679 |
+
+The largest sampled relative L2 errors against BF16 for these schedules were
+0.07443 (UE8M0) and 0.07252 (BF16 scales). The speedup comes from forward.
+The package ships 12 derived kernel headers. The direct native Actlize path
+remains slower on standalone ragged BF16 projections, so the staged epilogue
+continues to use the specialized PPU mainloop.
