@@ -111,7 +111,7 @@ def _distributed():
     def sample(*shape):
         return torch.randn(*shape, device="cuda").mul_(0.025).bfloat16().requires_grad_()
 
-    def check(ids, expect_transport):
+    def check(ids, expect_transport, fmt=None):
         x = sample(ids.size(0), hidden)
         dy = torch.randn_like(x)
         p = torch.rand(ids.shape, device=x.device, requires_grad=True)
@@ -119,7 +119,10 @@ def _distributed():
         w2 = [sample(hidden, 512)]
 
         def step():
-            y = te.bf16_mega_moe(x, ids, p, w1, w2, ep_group=group)
+            if fmt is None:
+                y = te.bf16_mega_moe(x, ids, p, w1, w2, ep_group=group)
+            else:
+                y = te.fp8_mega_moe(x, ids, p, w1, w2, ep_group=group, scale_format=fmt)
             return (y, *torch.autograd.grad(y, (x, p, *w1, *w2), dy))
 
         ref = step()
@@ -140,6 +143,8 @@ def _distributed():
         if rank == 1:
             ids.fill_(-1)
         check(ids, True)
+        for fmt in ("ue8m0", "bf16"):
+            check(ids, True, fmt)
         if rank == 0:
             ids.fill_(0)
         check(ids, False)

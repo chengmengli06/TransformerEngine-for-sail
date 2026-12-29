@@ -83,3 +83,45 @@ def project(x, weights, offsets, scale_format):
             data, w, xs, ws, offsets, out, len(weights), n, width, scale_format == "ue8m0", 64
         )
     return out
+
+
+@triton.jit
+def _weight_grad(
+    X, DY, XS, DS, Ends, DW, N: tl.constexpr, K: tl.constexpr, UE: tl.constexpr, B: tl.constexpr
+):
+    # The reduction runs over tokens. Apply both token scales before summing.
+    expert = tl.program_id(0)
+    i = tl.program_id(1) * B + tl.arange(0, B)
+    j = tl.program_id(2) * B + tl.arange(0, B)
+    start = tl.load(Ends + expert)
+    end = tl.load(Ends + expert + 1)
+    acc = tl.full((B, B), 0, tl.float32)
+    for token in range(start, end):
+        a = tl.load(DY + token * N + i).to(tl.float32)
+        b = tl.load(X + token * K + j).to(tl.float32)
+        ds = tl.load(DS + token * (N // 128) + tl.program_id(1) // (128 // B)).to(tl.float32)
+        xs = tl.load(XS + token * (K // 128) + tl.program_id(2) // (128 // B)).to(tl.float32)
+        if UE:
+            ds = tl.exp2(ds - 127.0)
+            xs = tl.exp2(xs - 127.0)
+        acc += (a[:, None] * b[None, :]) * (ds * xs)
+    tl.store(DW + (expert * N + i[:, None]) * K + j[None, :], acc)
+
+
+def gradients(x, dy, weights, offsets, scale_format):
+    """Reuse quantized output gradients for dgrad and per-token wgrad."""
+    n, k = weights[0].shape
+    dw = x.new_zeros((len(weights), n, k))
+    dx = torch.empty_like(x)
+    if x.shape[0]:
+        data, xs = _quantize(x, scale_format)
+        grad, ds = _quantize(dy, scale_format)
+        transposed = torch.cat([w.T for w in weights])
+        w, ws = _quantize(transposed, scale_format, weight=True)
+        ue = scale_format == "ue8m0"
+        grid = (x.size(0) // 64 + len(weights), k // 128)
+        _projection[grid](grad, w, ds, ws, offsets, dx, len(weights), k, n, ue, 64)
+        _weight_grad[(len(weights), n // 64, k // 64)](
+            data, grad, xs, ds, offsets, dw, n, k, ue, 64
+        )
+    return dx, dw.unbind()

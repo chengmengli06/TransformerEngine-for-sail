@@ -543,7 +543,9 @@ Use `fp8_mega_moe(*inputs, ep_group=group, scale_format="ue8m0")` or select
 and FC2 dot products, FP32 accumulation and BF16 outputs. Activations have one
 scale per token per 128 channels. Each 128×128 weight block has its own scale.
 Both widths must be divisible by 128. This eager implementation quantizes on
-each forward call. Backward uses BF16 grouped GEMMs with saved activations.
+each forward call. Backward uses E4M3 dot products for input gradients. Weight gradients use
+E4M3 operands with each token’s scales applied before FP32 outer-product
+accumulation. This correctness path does not use FP8 MMA for weight gradients.
 Zero-CTA exchanges BF16 payloads. Use the same options on every rank.
 
 ```bash

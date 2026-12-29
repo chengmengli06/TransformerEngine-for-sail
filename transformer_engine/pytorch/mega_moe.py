@@ -121,6 +121,7 @@ class _ClampedFallback(torch.autograd.Function):
             y = x.new_empty((x.size(0), weights[n].size(1)))
             _save_activation(z, probs, None, y, clamp_value=limit)
             routed = project(y, weights[n:])
+            ctx.scale_format = scale_format
             ctx.plan, ctx.limit = plan, limit
             ctx.save_for_backward(x, z, y, probs, offsets, order, *weights)
             return tex.mega_moe_combine(_restore(routed, order, plan))
@@ -139,7 +140,15 @@ class _ClampedFallback(torch.autograd.Function):
             received = redispatch(dy[:, None, :].expand(-1, plan.topk, -1), plan)
             routed = received.index_select(0, order)
             experts = _GroupedExperts(offsets.contiguous())
-            dh = experts.project(routed, w2, backward=True)
+
+            def gradients(values, grad, matrices):
+                if ctx.scale_format is not None:
+                    from .triton.mega_moe_fp8 import gradients as fp8_gradients
+
+                    return fp8_gradients(values, grad, matrices, offsets, ctx.scale_format)
+                return experts.project(grad, matrices, backward=True), None
+
+            dh, dw2 = gradients(y, routed, w2)
             z, probs = z.contiguous(), probs.contiguous()
             dz, dp = torch.empty_like(z), torch.empty_like(probs)
             if z.numel():
@@ -150,11 +159,12 @@ class _ClampedFallback(torch.autograd.Function):
                 )
             else:
                 dp.zero_()
-            dx = experts.project(dz, w1, backward=True)
+            dx, dw1 = gradients(x, dz, w1)
             dx = tex.mega_moe_combine(_restore(dx, order, plan))
             dp = _restore(dp, order, plan)
-            dw2 = experts.wgrad(y, routed, w2)
-            dw1 = experts.wgrad(x, dz, w1)
+            if ctx.scale_format is None:
+                dw2 = experts.wgrad(y, routed, w2)
+                dw1 = experts.wgrad(x, dz, w1)
             return dx, None, dp, None, None, None, *dw1, *dw2
 
 
@@ -528,7 +538,7 @@ def fp8_mega_moe(
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
     scale_format: str = "ue8m0",
 ) -> Tensor:
-    """Eager SwiGLU with E4M3 forward projections and BF16 backward.
+    """Eager SwiGLU with E4M3 projections and per-token scaled gradients.
 
     Inputs follow bf16_mega_moe. Each token has a separate scale per 128 channels.
     Weights use 128x128 blocks. Select "ue8m0" or "bf16" on every rank.
