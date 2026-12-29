@@ -11,7 +11,11 @@
 // in tile_off. No host sync: the tile count is read on device.
 #include <cstdint>
 #include <type_traits>
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <cutlass/bfloat16.h>
+#include <deep_gemm/cute_free/copy/aiu_g2s_atom.cuh>
+#include <deep_gemm/cute_free/copy/tsm_s2r_atom.cuh>
+#include <deep_gemm/cute_free/mma/mma_atom.cuh>
+#include <deep_gemm/cute_free/mainloop/mainloop.cuh>
 
 namespace moe_gemm {
 
@@ -25,6 +29,15 @@ struct GroupedParams {
   int const* row_off;
   int const* tile_off;
   int G, N, K;
+#if defined(NVTE_MOE_SCATTER)
+  const int* output_rows;
+  int output_stride;
+#elif defined(NVTE_MOE_SWIGLU_GRAD)
+  const bf16* gate_up;
+  const float* probability;
+  bf16* hidden;
+  float* partial_dp;
+#endif
   int stagger;  // cycles the second half of the grid waits before starting (phase-offset co-resident CTAs)
 };
 
@@ -53,7 +66,7 @@ struct TransBS2RAtom {
   }
 };
 
-// Smem-staged epilogue (EpiMode 1): each warp converts its accumulators to bf16 and writes one MMA row
+// Smem-staged epilogue: each warp converts its accumulators to bf16 and writes one MMA row
 // (16 rows x WARP_N cols) at a time into a private, row-padded smem buffer placed AFTER the pipeline ring
 // (so it never aliases the next tile's in-flight AIU loads), then reads full rows back as 16-byte vectors and
 // issues coalesced 16-byte global stores. Row padding of 8 bf16 (16 B) makes the fragment writes conflict-free
@@ -74,43 +87,10 @@ struct StagedEpilogue {
     return p;
   }
 
-  // PROBE (EpiMode 4): identical traffic, but 16-byte fragment writes in a lane-contiguous permuted order.
-  // Output is scrambled on purpose; timing only.
-  static __device__ __forceinline__ void store_probe_wide(char* stage, int m_off, int n_off, int warp_row, int warp_col,
-                                                          int lane, bf16* D, int ldd, int max_row,
-                                                          float const (&acc)[kMmasM][kMmasN][8]) {
-    uint16_t* buf = reinterpret_cast<uint16_t*>(stage);
-    const int t_row = lane >> 2, t_col = lane & 3;
-    const int rd_row = lane / kVecPerRow, rd_vec = lane % kVecPerRow;
-    const int col0 = n_off + warp_col * WARP_N;
-    #pragma unroll
-    for (int mm = 0; mm < kMmasM; ++mm) {
-      uint4* p0 = reinterpret_cast<uint4*>(buf + t_row * kRowElems + t_col * 16);
-      uint4* p1 = reinterpret_cast<uint4*>(buf + (t_row + 8) * kRowElems + t_col * 16);
-      p0[0] = make_uint4(cvt(acc[mm][0][1], acc[mm][0][0]), cvt(acc[mm][0][5], acc[mm][0][4]),
-                         cvt(acc[mm][1][1], acc[mm][1][0]), cvt(acc[mm][1][5], acc[mm][1][4]));
-      p0[1] = make_uint4(cvt(acc[mm][2][1], acc[mm][2][0]), cvt(acc[mm][2][5], acc[mm][2][4]),
-                         cvt(acc[mm][3][1], acc[mm][3][0]), cvt(acc[mm][3][5], acc[mm][3][4]));
-      p1[0] = make_uint4(cvt(acc[mm][0][3], acc[mm][0][2]), cvt(acc[mm][0][7], acc[mm][0][6]),
-                         cvt(acc[mm][1][3], acc[mm][1][2]), cvt(acc[mm][1][7], acc[mm][1][6]));
-      p1[1] = make_uint4(cvt(acc[mm][2][3], acc[mm][2][2]), cvt(acc[mm][2][7], acc[mm][2][6]),
-                         cvt(acc[mm][3][3], acc[mm][3][2]), cvt(acc[mm][3][7], acc[mm][3][6]));
-      __syncwarp();
-      const int row_base = m_off + warp_row * WARP_M + mm * kMmaM;
-      #pragma unroll
-      for (int pass = 0; pass < kMmaM / kRowsPerPass; ++pass) {
-        const int r = pass * kRowsPerPass + rd_row;
-        const uint4 v = *reinterpret_cast<const uint4*>(buf + r * kRowElems + rd_vec * 8);
-        if (row_base + r < max_row)
-          *reinterpret_cast<uint4*>(D + int64_t(row_base + r) * ldd + col0 + rd_vec * 8) = v;
-      }
-      __syncwarp();
-    }
-  }
-
   static __device__ __forceinline__ void store(char* stage, int m_off, int n_off, int warp_row, int warp_col,
                                                int lane, bf16* D, int ldd, int max_row,
-                                               float const (&acc)[kMmasM][kMmasN][8]) {
+                                               float const (&acc)[kMmasM][kMmasN][8],
+                                               const GroupedParams& args, int base_row) {
     uint16_t* buf = reinterpret_cast<uint16_t*>(stage);
     const int t_row = lane >> 2, t_col = lane & 3;
     const int rd_row = lane / kVecPerRow, rd_vec = lane % kVecPerRow;
@@ -132,88 +112,82 @@ struct StagedEpilogue {
       for (int pass = 0; pass < kMmaM / kRowsPerPass; ++pass) {
         const int r = pass * kRowsPerPass + rd_row;
         const uint4 v = *reinterpret_cast<const uint4*>(buf + r * kRowElems + rd_vec * 8);
-        if (row_base + r < max_row)
-          *reinterpret_cast<uint4*>(D + int64_t(row_base + r) * ldd + col0 + rd_vec * 8) = v;
+        const int row = row_base + r, col = col0 + rd_vec * 8;
+#if defined(NVTE_MOE_SWIGLU_GRAD)
+        const auto *z = args.gate_up + int64_t(base_row) * 1024;
+        const auto *p = args.probability + base_row;
+        auto *h = args.hidden + int64_t(base_row) * 512;
+        auto *dp = args.partial_dp + int64_t(base_row) * 8;
+        // Padded rows must participate in the warp reduction.
+        const bool valid = row < max_row;
+        float dot = 0.f;
+        if (valid) {
+          const uint4 a = *reinterpret_cast<const uint4*>(z + int64_t(row) * 1024 + col);
+          const uint4 b = *reinterpret_cast<const uint4*>(z + int64_t(row) * 1024 + 512 + col);
+          const bf16* av = reinterpret_cast<const bf16*>(&a);
+          const bf16* bv = reinterpret_cast<const bf16*>(&b);
+          const bf16* dv = reinterpret_cast<const bf16*>(&v);
+          uint4 gate, up, hidden;
+          auto* gv = reinterpret_cast<bf16*>(&gate);
+          auto* uv = reinterpret_cast<bf16*>(&up);
+          auto* hv = reinterpret_cast<bf16*>(&hidden);
+          const float scale = p[row];
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const float x = float(av[i]), u = float(bv[i]), d = float(dv[i]);
+            const float sig = __fdividef(1.f, 1.f + __expf(-x));
+            const float silu = x * sig, act = silu * u, grad = d * scale;
+            dot += act * d;
+            gv[i] = bf16(grad * u * sig * (1.f + x * (1.f - sig)));
+            uv[i] = bf16(grad * silu);
+            hv[i] = bf16(act * scale);
+          }
+          *reinterpret_cast<uint4*>(D + int64_t(row) * 1024 + col) = gate;
+          *reinterpret_cast<uint4*>(D + int64_t(row) * 1024 + 512 + col) = up;
+          *reinterpret_cast<uint4*>(h + int64_t(row) * 512 + col) = hidden;
+        }
+        for (int mask = 4; mask > 0; mask >>= 1)
+          dot += __shfl_xor_sync(0xffffffffu, dot, mask, 8);
+        if (valid && rd_vec == 0) dp[int64_t(row) * 8 + col0 / 64] = dot;
+#elif defined(NVTE_MOE_SCATTER)
+        if (row < max_row) {
+          const int wire = args.output_rows[base_row + row];
+          *reinterpret_cast<uint4*>(args.D + int64_t(wire) * args.output_stride + col) = v;
+        }
+#else
+        if (row < max_row)
+          *reinterpret_cast<uint4*>(D + int64_t(row) * ldd + col) = v;
+#endif
       }
       __syncwarp();
     }
   }
 };
 
-// Deferred-half epilogue (EpiMode 3). Per warp a 4 KB buffer (32 rows x 64 bf16, 16-byte chunks XOR-swizzled by
-// row so fragment writes and row reads are conflict-free) placed after the pipeline ring. At a tile's end the
-// warp stores its top 32 rows immediately through the buffer, then parks its bottom 32 rows there; those are
-// written one 16-byte vector per lane per k-iteration of the NEXT tile (via Mainloop::run_hooked), so half of
-// the output write stream overlaps MMA work instead of backing up in the LSU at the DRAM write rate.
-template <int WARP_M, int WARP_N>
-struct DeferredEpilogue {
-  static_assert(WARP_M == 64 && WARP_N == 64, "DeferredEpilogue assumes 64x64 warp tiles");
-  static constexpr int kRows = 32;                       // rows held in the buffer
-  static constexpr int kWarpBytes = kRows * WARP_N * 2;  // 4 KB
-  static constexpr int kVecs = kRows * WARP_N / 8 / 32;  // 16-byte vectors per lane per half (8)
-
-  struct Pending {
-    bf16* D;       // expert base of D (row0 applied)
-    int ldd, row, col, max_row;
-    bool active;
-  };
-
-  static __device__ __forceinline__ uint32_t cvt(float hi, float lo) {
-    uint32_t p;
-    asm("ppu.cvt.rtte.bf16x2.f32 %0, %1, %2;\n" : "=r"(p) : "f"(hi), "f"(lo));
-    return p;
-  }
-  // byte offset of (row r, 16-byte chunk c) in the swizzled buffer
-  static __device__ __forceinline__ int off(int r, int c) { return r * (WARP_N * 2) + ((c ^ (r & 7)) << 4); }
-
-  // write accumulator rows [mm0*16, mm0*16+32) of the warp tile into the buffer
-  template <int kMmasN>
-  static __device__ __forceinline__ void write_half(char* buf, int lane, int mm0, float const (&acc)[4][kMmasN][8]) {
-    const int t_row = lane >> 2, t_col = lane & 3;
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-      #pragma unroll
-      for (int mn = 0; mn < kMmasN; ++mn) {
-        const int r0 = mi * 16 + t_row, r1 = r0 + 8;
-        const int b = t_col * 4;
-        *reinterpret_cast<uint32_t*>(buf + off(r0, 2 * mn) + b) = cvt(acc[mm0 + mi][mn][1], acc[mm0 + mi][mn][0]);
-        *reinterpret_cast<uint32_t*>(buf + off(r0, 2 * mn + 1) + b) = cvt(acc[mm0 + mi][mn][5], acc[mm0 + mi][mn][4]);
-        *reinterpret_cast<uint32_t*>(buf + off(r1, 2 * mn) + b) = cvt(acc[mm0 + mi][mn][3], acc[mm0 + mi][mn][2]);
-        *reinterpret_cast<uint32_t*>(buf + off(r1, 2 * mn + 1) + b) = cvt(acc[mm0 + mi][mn][7], acc[mm0 + mi][mn][6]);
-      }
-    }
-  }
-  // store vector v (0..kVecs-1) of the buffered half: rows v*4 + lane/8, chunk lane%8
-  static __device__ __forceinline__ void store_vec(char const* buf, int lane, int v, Pending const& pd) {
-    const int r = v * 4 + (lane >> 3), c = lane & 7;
-    const uint4 val = *reinterpret_cast<uint4 const*>(buf + off(r, c));
-    if (pd.row + r < pd.max_row) *reinterpret_cast<uint4*>(pd.D + int64_t(pd.row + r) * pd.ldd + pd.col + c * 8) = val;
-  }
-};
-
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int WARP_M, int WARP_N, int STAGES, bool DenseS2Opt, bool OverlapPrologue,
-          int EpiMode = 0, bool FullPro = false, bool Continuous = false, bool TransB = false>
+          bool FullPro = false, bool Continuous = false, bool TransB = false>
 struct GroupedKernel {
-  using Base = deep_gemm::BF16GemmCuteFreeKernel<
-      BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, /*WARP_K=*/BLOCK_K, STAGES,
-      DenseS2Opt, OverlapPrologue, /*IsAlignedN=*/true,
-      std::integral_constant<::GemmType, ::GemmType::DenseGemm>>;
-  using BaseMainloop = typename Base::Mainloop;
-  // FullPro: the kernel issues all STAGES of the next tile before the epilogue (requires OverlapPrologue).
-  using G2SB = std::conditional_t<TransB, TransBG2SAtom<BLOCK_N, BLOCK_K>, typename Base::G2SAtomB>;
-  using S2RB = std::conditional_t<TransB, TransBS2RAtom<BLOCK_K>, typename Base::S2RAtomB>;
+  using MmaAtom = deep_gemm::mma::Bf16MmaAtom;
+  using G2SAtomA = deep_gemm::copy::AiuG2SAtom<bf16, BLOCK_M, BLOCK_K>;
+  using G2SB = std::conditional_t<TransB, TransBG2SAtom<BLOCK_N, BLOCK_K>,
+                                 deep_gemm::copy::AiuG2SAtom<bf16, BLOCK_N, BLOCK_K>>;
+  using S2RA = deep_gemm::copy::TsmS2RAtom<bf16, BLOCK_M, BLOCK_K, false>;
+  using S2RB = std::conditional_t<TransB, TransBS2RAtom<BLOCK_K>,
+                                 deep_gemm::copy::TsmS2RAtom<bf16, BLOCK_N, BLOCK_K, true>>;
   using Mainloop = deep_gemm::mainloop::Mainloop<
-      bf16, typename Base::G2SAtomA, G2SB, typename Base::S2RAtomA, S2RB,
-      typename Base::MmaAtom, BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K, STAGES, DenseS2Opt, OverlapPrologue,
+      bf16, G2SAtomA, G2SB, S2RA, S2RB,
+      MmaAtom, BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K, STAGES, DenseS2Opt, OverlapPrologue,
       (OverlapPrologue ? (FullPro ? STAGES : 1) : 0)>;
   static_assert(!FullPro || OverlapPrologue, "FullPro requires OverlapPrologue");
-  using Epilogue = typename Base::Epilogue;
-  static constexpr int kThreads = Base::kThreads;
-  static constexpr int kWarpsN = Base::kWarpsN;
+  static_assert(BLOCK_M % WARP_M == 0 && BLOCK_N % WARP_N == 0 && STAGES >= 2);
+  static constexpr int kWarpsN = BLOCK_N / WARP_N;
+  static constexpr int kThreads = BLOCK_M / WARP_M * kWarpsN * 32;
+  static constexpr int kMmasPerWarpM = WARP_M / MmaAtom::kMmaM;
+  static constexpr int kMmasPerWarpN = WARP_N / MmaAtom::kMmaN;
+  static constexpr int kAccumPerThread = MmaAtom::kAccumPerThread;
   using Staged = StagedEpilogue<WARP_M, WARP_N>;
-  static constexpr int kRingBytes = int(Base::SharedStorageSize);
-  using Deferred = DeferredEpilogue<WARP_M, WARP_N>;
-  static constexpr int kEpiBytes = (EpiMode == 1 || EpiMode == 4) ? Staged::kWarpBytes : (EpiMode == 3 ? Deferred::kWarpBytes : 0);
+  static constexpr int kRingBytes = STAGES * (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(bf16);
+  static constexpr int kEpiBytes = Staged::kWarpBytes;
   static constexpr int kSmem = ((kRingBytes + kEpiBytes * (kThreads / 32)) + 1023) / 1024 * 1024;
 
   struct Tile {
@@ -287,26 +261,14 @@ struct GroupedKernel {
 
   static __device__ __forceinline__ void epilogue(GroupedParams const& p, char* smem, Tile const& tile, int warp_id,
                                                   int warp_row, int warp_col, int lane,
-                                                  float (&accum)[Base::kMmasPerWarpM][Base::kMmasPerWarpN][Base::kAccumPerThread]) {
-    if constexpr (EpiMode == 2) {  // probe only: no epilogue (keeps the mainloop alive), results invalid
-      float probe = 0.f;
-      #pragma unroll
-      for (int i = 0; i < Base::kMmasPerWarpM; ++i)
-        #pragma unroll
-        for (int j = 0; j < Base::kMmasPerWarpN; ++j)
-          #pragma unroll
-          for (int k = 0; k < Base::kAccumPerThread; ++k) probe += accum[i][j][k];
-      if (probe == 1234567.f) p.D[threadIdx.x] = bf16(probe);
-    } else if constexpr (EpiMode == 4) {
-      Staged::store_probe_wide(smem + kRingBytes + warp_id * Staged::kWarpBytes, tile.m_off, tile.n_off, warp_row,
-                               warp_col, lane, p.D + int64_t(tile.row0) * p.N, p.N, tile.rows, accum);
-    } else if constexpr (EpiMode == 1) {
-      Staged::store(smem + kRingBytes + warp_id * Staged::kWarpBytes, tile.m_off, tile.n_off, warp_row, warp_col,
-                    lane, p.D + int64_t(tile.row0) * p.N, p.N, tile.rows, accum);
-    } else {
-      Epilogue::store(tile.m_off, tile.n_off, warp_row, warp_col, lane, p.D + int64_t(tile.row0) * p.N, p.N,
-                      tile.rows, p.N, accum);
-    }
+                                                  float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+#if defined(NVTE_MOE_SWIGLU_GRAD)
+    const int stride = 1024;  // dGate and dUp share a row.
+#else
+    const int stride = p.N;
+#endif
+    Staged::store(smem + kRingBytes + warp_id * Staged::kWarpBytes, tile.m_off, tile.n_off, warp_row, warp_col,
+                  lane, p.D + int64_t(tile.row0) * stride, p.N, tile.rows, accum, p, tile.row0);
   }
 
   // Continuous cross-tile pipeline: the whole persistent sequence of tiles is one long K loop. The load cursor
@@ -347,7 +309,7 @@ struct GroupedKernel {
     for (int s = 0; s < STAGES; ++s) {
       if (warp_id == 0 && lvalid) {
         auto lp = ml_params(p, ltile);
-        Base::G2SAtomA::load(smem_a + s * BLOCK_M * BLOCK_K, lp.ptr_A, lp.M, lp.lda, ltile.m_off, lk * BLOCK_K);
+        G2SAtomA::load(smem_a + s * BLOCK_M * BLOCK_K, lp.ptr_A, lp.M, lp.lda, ltile.m_off, lk * BLOCK_K);
         G2SB::load(smem_b + s * BLOCK_N * BLOCK_K, lp.ptr_B, lp.N, lp.ldb, ltile.n_off, lk * BLOCK_K);
       }
       cutlass::arch::cp_async_fence();
@@ -356,16 +318,13 @@ struct GroupedKernel {
     cutlass::arch::cp_async_wait<STAGES - 1>();
     __syncthreads();
 
-    uint32_t a_reg[2][Base::kMmasPerWarpM][4];
-    uint32_t b_reg[2][Base::kMmasPerWarpN][4];
+    uint32_t a_reg[2][kMmasPerWarpM][4];
+    uint32_t b_reg[2][kMmasPerWarpN][4];
     auto lp = ml_params(p, ltile);
-    [[maybe_unused]] typename Deferred::Pending pend{nullptr, 0, 0, 0, 0, false};
-    [[maybe_unused]] char* dbuf = smem + kRingBytes + warp_id * kEpiBytes;
-    [[maybe_unused]] int dv = 0;  // next deferred vector to store
     int read_stage = 0;
     bool skip_preload = false;
     while (true) {
-      float accum[Base::kMmasPerWarpM][Base::kMmasPerWarpN][Base::kAccumPerThread] = {};
+      float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
       auto k_step = [&](bool preload_done) __attribute__((always_inline)) {
         const int next_read_stage = (read_stage + 1 >= STAGES) ? 0 : read_stage + 1;
         Mainloop::mma_tile(read_stage, warp_row, warp_col, 0, smem, accum, warp_id, lvalid,
@@ -378,43 +337,15 @@ struct GroupedKernel {
           if (lvalid) lp = ml_params(p, ltile);
         }
         read_stage = next_read_stage;
-        if constexpr (EpiMode == 3) {  // spread the previous tile's parked rows over this tile's k-iterations
-          if (pend.active && dv < Deferred::kVecs) {
-            Deferred::store_vec(dbuf, lane, dv, pend);
-            ++dv;
-          }
-        }
       };
       // Peeled first k-iteration: accumulators are known zero here, so the compiler can emit the
       // non-accumulating MMA form instead of zeroing 128 registers per thread every tile.
       k_step(skip_preload);
       skip_preload = true;
       for (int ck = 1; ck < KT; ++ck) k_step(true);
-      if constexpr (EpiMode == 3) {
-        if (pend.active)
-          for (; dv < Deferred::kVecs; ++dv) Deferred::store_vec(dbuf, lane, dv, pend);
-        __syncwarp();
-        bf16* Dt = p.D + int64_t(ctile.row0) * p.N;
-        const int row = ctile.m_off + warp_row * WARP_M, col = ctile.n_off + warp_col * WARP_N;
-        Deferred::template write_half<Base::kMmasPerWarpN>(dbuf, lane, 0, accum);
-        __syncwarp();
-        const typename Deferred::Pending now{Dt, p.N, row, col, ctile.rows, true};
-        #pragma unroll
-        for (int v = 0; v < Deferred::kVecs; ++v) Deferred::store_vec(dbuf, lane, v, now);
-        __syncwarp();
-        Deferred::template write_half<Base::kMmasPerWarpN>(dbuf, lane, 2, accum);
-        __syncwarp();
-        pend = typename Deferred::Pending{Dt, p.N, row + 32, col, ctile.rows, true};
-        dv = 0;
-      } else {
-        epilogue(p, smem, ctile, warp_id, warp_row, warp_col, lane, accum);
-      }
+      epilogue(p, smem, ctile, warp_id, warp_row, warp_col, lane, accum);
       ct += gridDim.x;
       if (!get_tile(p, tb, ct, total, n_blocks, ctile)) break;
-    }
-    if constexpr (EpiMode == 3) {
-      if (pend.active)
-        for (; dv < Deferred::kVecs; ++dv) Deferred::store_vec(dbuf, lane, dv, pend);
     }
     cutlass::arch::cp_async_wait<0>();
   }
@@ -438,52 +369,18 @@ struct GroupedKernel {
     if constexpr (OverlapPrologue) {
       if (valid) Mainloop::issue_prologue_stages(smem, warp_id, ml_params(p, tile), tile.m_off, tile.n_off);
     }
-    [[maybe_unused]] typename Deferred::Pending pend{nullptr, 0, 0, 0, 0, false};
-    [[maybe_unused]] char* dbuf = smem + kRingBytes + warp_id * kEpiBytes;
     while (valid) {
-      float accum[Base::kMmasPerWarpM][Base::kMmasPerWarpN][Base::kAccumPerThread] = {};
-      if constexpr (EpiMode == 3) {
-        Mainloop::run_hooked(ml_params(p, tile), smem, warp_id, warp_row, warp_col, 0, tile.m_off, tile.n_off, accum,
-                             [&](int k_iter) {
-                               if (pend.active && k_iter < Deferred::kVecs) Deferred::store_vec(dbuf, lane, k_iter, pend);
-                             });
-      } else {
-        Mainloop::run(ml_params(p, tile), smem, warp_id, warp_row, warp_col, 0, tile.m_off, tile.n_off, accum);
-      }
+      float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
+      Mainloop::run(ml_params(p, tile), smem, warp_id, warp_row, warp_col, 0, tile.m_off, tile.n_off, accum);
       Tile next;
       t += gridDim.x;
       const bool next_valid = get_tile(p, tb, t, total, n_blocks, next);
       if constexpr (OverlapPrologue) {
         if (next_valid) Mainloop::issue_prologue_stages(smem, warp_id, ml_params(p, next), next.m_off, next.n_off);
       }
-      if constexpr (EpiMode == 3) {
-        const int KT = (p.K + BLOCK_K - 1) / BLOCK_K;
-        if (pend.active) {  // leftovers when the tile had fewer k-iterations than vectors
-          for (int v = KT; v < Deferred::kVecs; ++v) Deferred::store_vec(dbuf, lane, v, pend);
-        }
-        __syncwarp();
-        bf16* Dt = p.D + int64_t(tile.row0) * p.N;
-        const int row = tile.m_off + warp_row * WARP_M, col = tile.n_off + warp_col * WARP_N;
-        Deferred::template write_half<Base::kMmasPerWarpN>(dbuf, lane, 0, accum);
-        __syncwarp();
-        typename Deferred::Pending now{Dt, p.N, row, col, tile.rows, true};
-        #pragma unroll
-        for (int v = 0; v < Deferred::kVecs; ++v) Deferred::store_vec(dbuf, lane, v, now);
-        __syncwarp();
-        Deferred::template write_half<Base::kMmasPerWarpN>(dbuf, lane, 2, accum);
-        __syncwarp();
-        pend = typename Deferred::Pending{Dt, p.N, row + 32, col, tile.rows, true};
-      } else {
-        epilogue(p, smem, tile, warp_id, warp_row, warp_col, lane, accum);
-      }
+      epilogue(p, smem, tile, warp_id, warp_row, warp_col, lane, accum);
       tile = next;
       valid = next_valid;
-    }
-    if constexpr (EpiMode == 3) {
-      if (pend.active) {
-        #pragma unroll
-        for (int v = 0; v < Deferred::kVecs; ++v) Deferred::store_vec(dbuf, lane, v, pend);
-      }
     }
   }
 };

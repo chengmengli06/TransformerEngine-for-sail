@@ -2,7 +2,7 @@
 
 def gemm_config(n,k,transpose,preset='default'):
     if preset not in ('default','compact'):raise ValueError('Unknown MegaMoE GEMM occupancy preset')
-    config=dict(block_m=256,block_n=256,block_k=64,warp_m=64,warp_n=64,stages=3,epi=1)
+    config=dict(block_m=256,block_n=256,block_k=64,warp_m=64,warp_n=64,stages=3)
     if k<=512 and n%128==0:config.update(block_n=128,stages=2,cont=True,ctas_per_cu=2)
     elif k<=1024:config.update(cont=True)
     else:config.update(overlap=True,fullpro=True)

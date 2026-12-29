@@ -115,14 +115,14 @@ extern "C" void launch(void* a, void* b, void* table, int* rows, int* tiles,
 
 
 def grouped_bf16(x, output, rows, tiles, pointers, transpose, block_m, block_n, block_k,
-                 warp_m, warp_n, stages, epi, cont=False, overlap=False, fullpro=False,
+                 warp_m, warp_n, stages, cont=False, overlap=False, fullpro=False,
                  ctas_per_cu=1):
     if x.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
         raise TypeError("Grouped BF16 requires BF16 operands and output")
     if not x.size(0):
         return
     template = (f"GroupedKernel<{block_m},{block_n},{block_k},{warp_m},{warp_n},{stages},"
-                f"true,{int(overlap)},{epi},{int(fullpro and overlap)},{int(cont)},{int(transpose)}>")
+                f"true,{int(overlap)},{int(fullpro and overlap)},{int(cont)},{int(transpose)}>")
     launch = _bf16_kernel(ctas_per_cu, template, False)
     launch(x, output, pointers, rows, tiles, pointers.numel(), output.size(1), x.size(1),
            get_num_sms(), torch.cuda.current_stream())

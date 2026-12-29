@@ -28,6 +28,56 @@ namespace deep_gemm {
 using namespace cute;
 using cutlass::KernelHardwareInfo;
 
+#ifdef NVTE_MOE_WIRE_HEADER_BYTES
+// Store a complete expert projection directly into the peer return layout.
+template <class CollectiveEpilogue, class TileShape, class Params, class Mma,
+          class Coord, class Accumulators, class Extent>
+CUTLASS_DEVICE void scatter_rows(const Params& params, Mma& tiled_mma, int thread_idx,
+                                 Coord blk_coord_mnkl, Accumulators& accumulators,
+                                 int M, Extent N, int first_row) {
+  // Preserve the stock FP8 epilogue's pairs of adjacent accumulator
+  // values. Redirect only the output row so prefetched tiles stay live.
+  using Fragment = typename CollectiveEpilogue::FragmentAccumulator;
+  using Vector = typename CollectiveEpilogue::VectorType;
+  using CopyAtom = typename CollectiveEpilogue::CopyAtomR2G;
+  typename CollectiveEpilogue::ThreadEpilogueOp convert(params.epilogue.thread);
+  auto coords = tiled_mma.get_thread_slice(thread_idx).partition_C(
+      local_tile(make_identity_tensor(make_shape(M, N)), take<0,2>(TileShape{}),
+                 make_coord(get<0>(blk_coord_mnkl), get<1>(blk_coord_mnkl))));
+  const int sorted_start = first_row;
+  CUTLASS_PRAGMA_UNROLL
+  for (int warp_m = 0; warp_m < size<1>(coords); ++warp_m) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int mma_m = 0; mma_m < size<1>(shape<0>(coords)); ++mma_m) {
+      const int row = get<0>(coords(make_coord(Int<0>{}, mma_m, Int<0>{}),
+                                    warp_m, Int<0>{}));
+      if (row < M) {
+        const int wire_row = params.signal[sorted_start + row];
+        if (wire_row >= 0) {
+          auto* output = params.epilogue.ptr_D + int64_t(wire_row) * (N + NVTE_MOE_WIRE_HEADER_BYTES / 2);
+          CUTLASS_PRAGMA_UNROLL
+          for (int warp_n = 0; warp_n < size<2>(coords); ++warp_n) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int mma_n = 0; mma_n < size<2>(shape<0>(coords)); ++mma_n) {
+              const int col = get<1>(coords(make_coord(Int<0>{}, mma_m, mma_n), warp_m, warp_n));
+              if (CollectiveEpilogue::kIsAlignedN || col + 1 < N) {
+                const auto& values = *reinterpret_cast<const Fragment*>(
+                    accumulators(make_coord(_, mma_m, mma_n), warp_m, warp_n).data());
+                auto converted = convert(values);
+                auto source = make_tensor(reinterpret_cast<Vector*>(converted.data()), make_shape(1));
+                auto dest = make_tensor(reinterpret_cast<Vector*>(output + col), make_shape(1));
+                copy(CopyAtom{}, source, dest);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
+
 template <
   class ProblemShape_,
   class CollectiveMainloop_,
@@ -224,7 +274,10 @@ public:
         thread_idx,
         smem_buf
       );
-      // update params.epilogue for ptrC and ptrD
+#ifdef NVTE_MOE_WIRE_HEADER_BYTES
+      scatter_rows<CollectiveEpilogue, TileShape>(params, tiled_mma, thread_idx, blk_coord_mnkl,
+          accumulators, M, N, deep_scheduler.curr_offset_m());
+#else
       auto params_epilogue_local = params.epilogue;
       params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
       // Epilogue and write to gD
@@ -239,6 +292,7 @@ public:
         thread_idx,
         (char*)&shared_storage.tensors.epilogue
       );
+#endif
       if constexpr(kEnableSboOverlap && TileScheduler::GEMM_TYPE == GemmType::GroupedMasked) {
         cp_async_wait<0>();
         __syncthreads();
@@ -754,7 +808,10 @@ public:
           }
           copy(tCsSFA(_,_,_,make_coord(_0{}, smem_pipe_read)), tCrSFA);
         } // while k_tile_count
-         // update params.epilogue for ptrC and ptrD
+#ifdef NVTE_MOE_WIRE_HEADER_BYTES
+         scatter_rows<CollectiveEpilogue, TileShape>(params, tiled_mma, thread_idx, blk_coord_mnkl,
+             accumulators, M, N, deep_scheduler.curr_offset_m());
+#else
         auto params_epilogue_local = params.epilogue;
         params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c();
         params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
@@ -770,6 +827,7 @@ public:
           thread_idx,
           (char*)&shared_storage.tensors.epilogue
         );
+#endif
         if (n_iter < N_EXPAND - 1) {
           k_tile_count = k_tile_count_reset;
           cp_async_wait<Stages-1>();

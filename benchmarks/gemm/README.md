@@ -587,3 +587,20 @@ This removes the external DeepGEMM package, header-path configuration and
 installed-header hash checks. FP8 uses a separate UE8M0 or BF16 scale
 per token per 128 channels and 128×128 expert weight blocks. The tuned training
 schedule uses FP8 FC1 weight gradients and BF16 FC2 weight gradients.
+
+### Zero-CTA wheel checks
+
+The EP8, 16K full-layer replay at revision 1e250dd used the repository PPU
+build preset and the wheel's Actlize headers. A fixture-side Megatron adapter
+supplied the shared-expert and router pieces. Across 80 interleaved samples
+per arm, median training times were 15.166 ms for BF16 and 14.713 / 14.694 ms
+for tokenwise FP8 with UE8M0 / BF16 scales. The latter schedules unpack after
+FC1. All nine native adapter tests passed.
+
+The next size reduction removes the dense BF16 scheduler, the generic dense
+kernel, two dense epilogues, and the dense template alias. The projections
+instantiate the packed mainloop directly. Scatter and SwiGLU gradients select
+their stores at compile time. This eliminates runtime rewriting of BF16 and
+FP8 headers. On PPU, the staged BF16 scatter preserved both permutations and
+packet headers and the SwiGLU adjoint matched autograd. FP8 scatter preserved
+the 16-byte header and matched the headerless path with empty experts.

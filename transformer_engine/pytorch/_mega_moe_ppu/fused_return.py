@@ -2,37 +2,23 @@
 import os
 from functools import lru_cache
 from pathlib import Path
-import hashlib,fcntl
 import torch
-from .scatter_codegen import render
 from collections import Counter
-INFO={}
 CALLS=Counter()
 
 @lru_cache(None)
 def extension():
-    from torch.utils.cpp_extension import load, get_default_build_root
-    include=Path(__file__).parent/'csrc/include'
-    original=include/'deep_gemm/impls/bf16_grouped_cute_free.cuh'
-    generated=render(original.read_text())
-    directory=(Path(get_default_build_root()) / "mega_moe_fused_return_generated").resolve()
-    directory.mkdir(parents=True,exist_ok=True)
-    target=directory/'grouped_scatter.cuh'
-    with (directory/'header.lock').open('w') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        if not target.exists() or target.read_text()!=generated:target.write_text(generated)
-    INFO.update(generated_header_sha256=hashlib.sha256(generated.encode()).hexdigest())
+    from torch.utils.cpp_extension import load
     layout=load(name='mega_moe_fused_return_layout_cuda',sources=[str(Path(__file__).parent/'csrc/fused_return.cu')],
         extra_cuda_cflags=['-O3','-no-simt'],verbose=False)
-    return ScatterExtension(layout,target)
+    return ScatterExtension(layout)
 
 class ScatterExtension:
-    def __init__(self,layout,header):
+    def __init__(self,layout):
         self.prepare=layout.prepare
         self.prepare_cached=layout.prepare_cached
         self.prepare_coalesced=layout.prepare_coalesced
         self.retile=layout.retile
-        self.header=header
         self.kernels={}
 
     def kernel(self,transpose,config=None,dense_payload=False):
@@ -48,9 +34,9 @@ class ScatterExtension:
         header_bytes = 0 if dense_payload else 16
         stride_bf16 = 2048 + header_bytes // 2
         code=f'''#define BF16_HGRTC
-#include "{self.header}"
-// generated sha {INFO['generated_header_sha256']}
-using Kernel=moe_gemm::GroupedKernel<{bm},{bn},64,64,64,{st},true,{'true' if overlap else 'false'},1,{'true' if fullpro else 'false'},true,{'true' if transpose else 'false'}>;
+#define NVTE_MOE_SCATTER
+#include <deep_gemm/impls/bf16_grouped_cute_free.cuh>
+using Kernel=moe_gemm::GroupedKernel<{bm},{bn},64,64,64,{st},true,{'true' if overlap else 'false'},{'true' if fullpro else 'false'},true,{'true' if transpose else 'false'}>;
 extern "C" __global__ __launch_bounds__(Kernel::kThreads,{ctas}) void scatter_kernel(moe_gemm::GroupedParams p){{extern __shared__ char smem[];Kernel::run(p,smem);}}
 extern "C" void launch(void* x,void* table,void* rows,void* tiles,void* wire,void* inverse,int g,int sms,void* stream,int& return_code){{
  moe_gemm::GroupedParams p{{(const moe_gemm::bf16*)x,nullptr,(const moe_gemm::bf16*const*)table,(moe_gemm::bf16*)((char*)wire+{header_bytes}),(const int*)rows,(const int*)tiles,g,2048,{k},(const int*)inverse,{stride_bf16},0}};

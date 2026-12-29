@@ -199,3 +199,63 @@ def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
     monkeypatch.setattr(grouped_gemm, "get_num_sms", lambda: 39)
     assert grouped_gemm.fp8_config(65536, 32, 1024, 2048)[1:7] == (192, 256, 128, 48, 64, 4)
     assert grouped_gemm.fp8_config(65536, 32, 2048, 512)[1:7] == (64, 128, 128, 32, 32, 3)
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+def test_zero_cta_staged_expert_epilogues():
+    """Exercise short, empty and multi-tile experts through the native epilogues."""
+    from transformer_engine.pytorch._mega_moe_ppu import fused_dh, fused_return, grouped_gemm
+    from transformer_engine.pytorch._mega_moe_ppu.pipelined import gemm
+
+    def sample(*shape):
+        return torch.randn(*shape, device="cuda").mul_(0.1).bfloat16()
+
+    rows = torch.tensor([0, 0, 111, 400, 512], device="cuda", dtype=torch.int32)
+    tiles = torch.tensor([0, 0, 1, 3, 4], device="cuda", dtype=torch.int32)
+    for k, n, transpose in [(512, 2048, False), (1024, 2048, True), (2048, 512, True)]:
+        x = sample(512, k)
+        w = sample(4, k, n) if transpose else sample(4, n, k)
+        table = torch.tensor([t.data_ptr() for t in w], device="cuda", dtype=torch.int64)
+        out = gemm(x, w, rows, tiles, table, transpose=transpose)
+        if n == 2048:
+            permutation = torch.randperm(512, device="cuda", dtype=torch.int32)
+            wire = torch.zeros((512, 2 * n + 16), device="cuda", dtype=torch.uint8)
+            fused_return.extension().scatter(
+                x, w[0], table, rows, tiles, wire, permutation, transpose, grouped_gemm.get_num_sms()
+            )
+            assert not wire[:, :16].count_nonzero()
+            assert torch.equal(wire[:, 16:].view(torch.bfloat16)[permutation.long()], out)
+        else:
+            z = sample(512, 1024).requires_grad_()
+            prob = torch.rand(512, device="cuda", requires_grad=True)
+            dz, dp, h = fused_dh.dh_swiglu(x, table, rows, tiles, z.detach(), prob.detach())
+            gate, up = z.float().chunk(2, dim=1)
+            ref = torch.nn.functional.silu(gate) * up * prob[:, None]
+            ref.backward(out.float())
+            for value, expected in [(dz, z.grad), (dp, prob.grad), (h, ref.bfloat16())]:
+                torch.testing.assert_close(value, expected, rtol=0.01, atol=1e-4)
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+@pytest.mark.parametrize("header_bytes", [0, 16])
+def test_zero_cta_fp8_expert_scatter(header_bytes):
+    """The packed FC2 epilogue preserves the return header and the inverse row map."""
+    from transformer_engine.pytorch._mega_moe_ppu import fp8_scatter, grouped_gemm
+
+    m, n, k = 2048, 2048, 512
+    counts = torch.tensor([0, m], device="cuda", dtype=torch.int32)
+    x = torch.ones(m, k, device="cuda", dtype=torch.float8_e4m3fn)
+    w = torch.ones(2, n, k, device="cuda", dtype=x.dtype)
+    scales = torch.arange(m, device="cuda", dtype=torch.float32).remainder(8).add_(1)
+    sa = scales.repeat(k // 128, 1).t()
+    sb = torch.ones(2, n // 128, k // 128, device="cuda")
+    sb[1].mul_(2)
+    wire = torch.full((m, 2 * n + header_bytes), 37, dtype=torch.uint8, device="cuda")
+    inverse = torch.randperm(m, device="cuda", dtype=torch.int32)
+    cfg = grouped_gemm.fp8_config(m, 2, n, k)
+    cfg = (*cfg[:6], 2, grouped_gemm.get_smem_config(2, k, cfg[1], cfg[2]))
+    launch = fp8_scatter.kernel(n, k, 2, cfg, dense_payload=header_bytes == 0)
+    launch(x, sa, w, sb, wire, inverse, counts, m, cfg[0], torch.cuda.current_stream())
+    assert (wire[:, :header_bytes] == 37).all()
+    result = wire[:, header_bytes:].view(torch.bfloat16)[inverse.long()]
+    assert torch.equal(result, (scales * (2 * k)).bfloat16()[:, None].expand_as(result))
