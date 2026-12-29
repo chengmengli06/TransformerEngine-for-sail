@@ -14,6 +14,12 @@ import torch.distributed as dist
 
 from transformer_engine.pytorch import _mega_moe_routing as routing
 from transformer_engine.pytorch import _mega_moe_zero_cta as transport
+from transformer_engine.pytorch.mega_moe import zero_cta_transport
+
+
+def test_zero_cta_public_import():
+    """The public MegaMoE module exposes the transport context manager."""
+    assert zero_cta_transport is transport.zero_cta_transport
 
 
 def test_zero_cta_group_admission(monkeypatch):

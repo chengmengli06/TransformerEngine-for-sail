@@ -548,7 +548,7 @@ all ranks. Put the collective context around the training loop, outside the meas
 
 ```python
 from transformer_engine.pytorch import bf16_mega_moe
-from transformer_engine.pytorch._mega_moe_zero_cta import zero_cta_transport
+from transformer_engine.pytorch.mega_moe import zero_cta_transport
 
 with zero_cta_transport(ep_group, hidden_size=2048, rows_per_peer=10240):
     for x, expert_ids, routing_weights, dy in batches:

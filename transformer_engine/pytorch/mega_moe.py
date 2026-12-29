@@ -16,6 +16,7 @@ from torch._subclasses.fake_tensor import is_fake
 import transformer_engine_torch as tex
 
 from ._mega_moe_routing import dispatch, redispatch, return_routes
+from ._mega_moe_zero_cta import zero_cta_transport as zero_cta_transport
 
 
 @lru_cache(maxsize=1)
