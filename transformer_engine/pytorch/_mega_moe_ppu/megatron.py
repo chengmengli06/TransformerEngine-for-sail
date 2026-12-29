@@ -10,7 +10,6 @@ from types import MethodType
 
 import torch
 from torch import nn
-from torch.autograd.function import once_differentiable
 
 from .cuda_routing import CudaPackRoute
 

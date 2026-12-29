@@ -7,10 +7,8 @@ import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 from .fixed_routing import (CONTIGUOUS_PACKET_ALIGNMENT, extension, pack, pack_compact,
                             unpack, unpack_compact)
-from .fixed import gemm,poison_tail
-from .direct import pointers
 from . import blockscale_fp8
-from .pipelined import comm_stream,enqueue,expert_wgrad
+from .pipelined import comm_stream, enqueue, expert_wgrad, gemm, pointers, poison_tail
 
 def _grouped_return_counts(live_counts):
     # The header stores token totals, followed by a row of route counts per chunk.
