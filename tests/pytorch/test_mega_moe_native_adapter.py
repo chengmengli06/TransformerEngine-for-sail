@@ -28,7 +28,7 @@ def test_routed_entry_passes_experts_and_gate(monkeypatch):
     monkeypatch.setenv("MEGA_MOE_PCCL_ZERO_CTA", "1")
     launch = Mock()
     monkeypatch.setattr(direct_pipelined.DirectPipelinedExperts, "apply", launch)
-    tokens = Mock(ndim=2, dtype=torch.bfloat16, is_cuda=True, device="cpu")
+    tokens = Mock(ndim=2, dtype=torch.bfloat16, is_cuda=True, device=torch.device("cpu"))
     tokens.size.return_value = 4
     ids = torch.zeros(4, 2, dtype=torch.int64)
     probs = torch.ones_like(ids, dtype=torch.float32)
