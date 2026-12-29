@@ -162,3 +162,40 @@ def test_zero_cta_fp8_wgrad_scales(bf16_scales, monkeypatch):
     assert launch(a, sa, b, sb, addresses, offsets, experts, m, n, torch.cuda.current_stream()) == 0
     expected = torch.stack([x @ y.T for x, y in zip(left, right)])
     torch.testing.assert_close(output, expected, atol=0.003, rtol=0.005)
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+def test_zero_cta_packed_fp8_experts():
+    """Check row and weight offsets across empty experts and incomplete tiles."""
+    from transformer_engine.pytorch._mega_moe_ppu.grouped_gemm import grouped_fp8
+
+    counts = [0, 1, 63, 0, 64, 65, 0, 191]
+    rows = torch.tensor([0, *counts], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+    m, n, k = sum(counts), 256, 512
+    x = torch.ones(m, k, device="cuda", dtype=torch.float8_e4m3fn)
+    w = torch.ones(len(counts), n, k, device="cuda", dtype=x.dtype)
+    sa = torch.arange(m, device="cuda", dtype=torch.float32).remainder(8).add_(1)
+    sb = torch.arange(1, len(counts) + 1, device="cuda", dtype=torch.float32)
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    grouped_fp8(x, sa[:, None].expand(-1, k // 128), w,
+                sb[:, None, None].expand(-1, n // 128, k // 128).contiguous(), out, rows, None)
+    expected = k * sa * sb.repeat_interleave(rows.diff())
+    torch.testing.assert_close(out, expected.bfloat16()[:, None].expand_as(out), rtol=0, atol=0)
+
+
+def test_zero_cta_return_rejects_unqualified_gemm(monkeypatch):
+    """Check the launch guard before scatter compiles an extension."""
+    from transformer_engine.pytorch._mega_moe_ppu.fused_return import return_wire
+
+    monkeypatch.setenv("MEGA_MOE_GEMM_PRESET", "unsupported")
+    with pytest.raises(ValueError, match="qualified default GEMM"):
+        return_wire(None, None, None, None, None, None, None)
+
+
+def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
+    """The large forward tile uses 16 warps, with different geometry for small K."""
+    from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm
+
+    monkeypatch.setattr(grouped_gemm, "get_num_sms", lambda: 39)
+    assert grouped_gemm.fp8_config(65536, 32, 1024, 2048)[1:7] == (192, 256, 128, 48, 64, 4)
+    assert grouped_gemm.fp8_config(65536, 32, 2048, 512)[1:7] == (64, 128, 128, 32, 32, 3)

@@ -160,12 +160,13 @@ def fp8_config(rows, experts, n, k):
     """Grouped no-pad tiles for the PPU1.5 expert projections."""
     m = ceil_div(rows, experts)
     if m > 256 and n % 256 == 0 and k > 512:
-        bm, bn, stages = 192, 256, 4
+        bm, bn, wm, wn, stages = 192, 256, 48, 64, 4
     else:
         bm = 64 if m >= 64 else 32
         bn = 128 if n % 128 == 0 else 64
+        wm, wn = bm // 2, bn // 2 if bm == 32 else bn // 4
         stages = 3 if k > 384 and bn == 128 and bm == 64 else 2
-    return (get_num_sms(), bm, bn, 128, bm // 2, bn // 2 if bm == 32 else bn // 4,
+    return (get_num_sms(), bm, bn, 128, wm, wn,
             stages, get_smem_config(stages, k, bm, bn))
 
 
@@ -176,17 +177,17 @@ def _fp8_kernel(n, k, experts, config):
 #include <deep_gemm/impls/fp8_gemm.cuh>
 using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
                               {experts},{stages},GemmType::GroupedNoPad>;
-extern "C" void launch(void* a,void* sa,void* b,void* sb,void* out,int* counts,int* tiles,
+extern "C" void launch(void* a,void* sa,void* b,void* sb,void* out,int* counts,
                        int m,int sms,void* stream,int& status) {{
     Gemm::run(static_cast<__ppu_bfloat16*>(out),static_cast<__hg_fp8_e4m3*>(a),
               static_cast<__hg_fp8_e4m3*>(b),static_cast<float*>(sa),static_cast<float*>(sb),
-              counts,tiles,m,m/{experts},static_cast<hggcStream_t>(stream),sms,{smem[0]});
+              counts,m,m/{experts},static_cast<hggcStream_t>(stream),sms,{smem[0]});
     status=hggcGetLastError();
 }}
 """
     args = (("a", torch.float8_e4m3fn), ("sa", torch.float32), ("b", torch.float8_e4m3fn),
             ("sb", torch.float32), ("out", torch.bfloat16), ("counts", torch.int32),
-            ("tiles", torch.int32), ("m", int), ("sms", int), ("stream", torch.cuda.Stream))
+            ("m", int), ("sms", int), ("stream", torch.cuda.Stream))
     return build("grouped_gemm_fp8", args, code)
 
 
@@ -198,9 +199,7 @@ def grouped_fp8(a, sa, b, sb, output, rows, config):
     if sb.dtype != torch.float32 or not sb.is_contiguous():
         raise ValueError("Expected contiguous FP32 projection scales")
     config = config or fp8_config(m, experts, n, k)
-    sms, bm, *_ = config
-    tiles = torch.empty((experts + ceil_div(m + 1 - experts, bm)) * 4,
-                        dtype=torch.int32, device=a.device)
+    sms = config[0]
     launch = _fp8_kernel(n, k, experts, config)
-    launch(a, column_scales(sa), b, sb, output, rows.diff(), tiles, m, sms,
+    launch(a, column_scales(sa), b, sb, output, rows.diff(), m, sms,
            torch.cuda.current_stream(a.device))

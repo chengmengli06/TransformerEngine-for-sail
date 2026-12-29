@@ -90,11 +90,11 @@ def kernel(n, k, experts, config, dense_payload=False):
 using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
                             {experts},{stages},GemmType::GroupedNoPad>;
 extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* inverse,
-    void* counts,void* tiles,int m,int sms,void* stream,int& return_code){{
+    void* counts,int m,int sms,void* stream,int& return_code){{
  Gemm::run(reinterpret_cast<__ppu_bfloat16*>(static_cast<char*>(wire)+{header_bytes}),
            static_cast<__hg_fp8_e4m3*>(a),static_cast<__hg_fp8_e4m3*>(b),
            static_cast<float*>(sa),static_cast<float*>(sb),static_cast<int*>(counts),
-           static_cast<int*>(tiles),m,m/{experts},static_cast<hggcStream_t>(stream),
+           m,m/{experts},static_cast<hggcStream_t>(stream),
            sms,{smem[0]},static_cast<int*>(inverse));
  return_code=hggcGetLastError();
 }}
@@ -103,7 +103,7 @@ extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* invers
         ("a", torch.float8_e4m3fn), ("sa", torch.float32),
         ("b", torch.float8_e4m3fn), ("sb", torch.float32),
         ("wire", torch.uint8), ("inverse", torch.int32),
-        ("counts", torch.int32), ("tiles", torch.int32),
+        ("counts", torch.int32),
         ("m", int), ("sms", int), ("stream", torch.cuda.Stream),
     )
     return compiler.build(f"mega_scatter_gemm_fp8_{n}_{k}_{experts}_{bm}_{bn}_{stages}", args, source)
@@ -141,7 +141,7 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
             config = fc2_config(m, experts, n, k)
             if config is None:
                 config = fp8_config(m, experts, n, k)
-        sms, bm, *_ = config
+        sms = config[0]
         if grid is not None:
             if not 0 < grid <= 4 * get_num_sms():
                 raise ValueError("FP8 scatter launch count is outside the supported tuning range")
@@ -149,9 +149,7 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
         if not 0 <= reserve_sms < sms:
             raise ValueError(f"Invalid FP8 scatter SM reservation of {reserve_sms} for {sms} SMs")
         sms -= reserve_sms
-        block_info = torch.empty((experts + ceil_div(m + 1 - experts, bm)) * 4,
-                                 dtype=torch.int32, device=rows.device)
         launch = kernel(n, k, experts, (*config[:-1], tuple(config[-1])), dense_payload)
-        launch(a, column_scales(sa), b, sb, wire, inverse, rows.diff(), block_info, m, sms,
+        launch(a, column_scales(sa), b, sb, wire, inverse, rows.diff(), m, sms,
                torch.cuda.current_stream(a.device))
     return wire, inverse

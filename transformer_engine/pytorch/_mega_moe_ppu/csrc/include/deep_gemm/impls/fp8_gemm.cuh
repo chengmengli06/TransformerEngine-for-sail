@@ -110,17 +110,6 @@ public:
   };
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
-  // Device side arguments
-  struct Arguments {
-    GemmUniversalMode mode{};
-    ProblemShape problem_shape{};
-    MainloopArguments mainloop{};
-    EpilogueArguments epilogue{};
-    KernelHardwareInfo hw_info{};
-    TileSchedulerArguments scheduler{};
-    int32_t* signal{nullptr};
-  };
-
   // Kernel entry point API
   struct Params {
     GemmUniversalMode mode{};
@@ -133,93 +122,6 @@ public:
     int32_t* signal{nullptr};
   };
 
-
-  // Convert to underlying arguments. In this case, a simple copy for the aliased type.
-  static
-  Params
-  to_underlying_arguments(Arguments const& args, void* workspace, int* grouped_layout) {
-    CUTLASS_TRACE_HOST("to_underlying_arguments():");
-    auto problem_shape = args.problem_shape;
-    if constexpr (cutlass::gemm::kernel::detail::Has_SwapAB_v<CollectiveMainloop>) {
-      // swap M/N
-      cute::get<0>(problem_shape) = cute::get<1>(args.problem_shape);
-      cute::get<1>(problem_shape) = cute::get<0>(args.problem_shape);
-    }
-    auto problem_shape_MNKL = cute::append<4>(problem_shape, 1);
-    // Get SM count if needed, otherwise use user supplied SM count
-    int sm_count = args.hw_info.cu_count;
-    if (sm_count <= 0) {
-      CUTLASS_TRACE_HOST("  WARNING: Arguments do not include a valid SM count.\n"
-          "  For optimal performance, populate the arguments KernelHardwareInfo struct with the SM count.");
-      sm_count = KernelHardwareInfo::query_device_multiprocessor_count(args.hw_info.device_id);
-    }
-
-    CUTLASS_TRACE_HOST("to_underlying_arguments(): Setting persistent grid SM count to " << sm_count);
-
-    KernelHardwareInfo hw_info{args.hw_info.device_id, sm_count};
-
-    // Calculate workspace pointers
-    uint8_t* workspace_ptr = reinterpret_cast<uint8_t*>(workspace);
-    size_t workspace_offset = 0;
-    void* scheduler_workspace = workspace_ptr;
-    workspace_offset += TileScheduler::template get_workspace_size<ProblemShape, ElementAccumulator>(
-      args.scheduler, args.problem_shape, args.hw_info, NumMmaWarpGroups);
-    workspace_offset = cutlass::round_nearest(workspace_offset,  cutlass::MinWorkspaceAlignment);
-    void* epilogue_workspace = workspace_ptr + workspace_offset;
-    workspace_offset += CollectiveEpilogue::get_workspace_size(args.problem_shape, args.epilogue);
-    workspace_offset = cutlass::round_nearest(workspace_offset,  cutlass::MinWorkspaceAlignment);
-    void* mainloop_workspace = nullptr;
-    // Precompute the sub tiles numbers in epilogue, pass into tile scheduler.  Therefore it will be used
-    // in separate reduction scheme for streamk case, NumEpilogueSubTiles default value is 1, which means
-    // subtile will not be used, therefore separate reduction will not be enabled.
-    constexpr uint32_t NumEpilogueSubTiles = 1; //CollectiveEpilogue::get_store_pipe_increment(TileShape{});
-    TileSchedulerParams scheduler = TileScheduler::to_underlying_arguments(grouped_layout,
-      problem_shape_MNKL, TileShape{}, ClusterShape{}, hw_info, args.scheduler, scheduler_workspace, NumEpilogueSubTiles);
-    return {
-      args.mode,
-      problem_shape,
-      CollectiveMainloop::to_underlying_arguments(args.problem_shape, args.mainloop, mainloop_workspace),
-      CollectiveEpilogue::to_underlying_arguments(args.problem_shape, args.epilogue, epilogue_workspace),
-      hw_info,
-      scheduler,
-      workspace,
-      args.signal
-    };
-  }
-
-  static bool
-  can_implement(Arguments const& args) {
-    bool implementable = (args.mode == GemmUniversalMode::kGemm) or
-        (args.mode == GemmUniversalMode::kBatched && cute::rank(ProblemShape{}) == 4);
-    if (!implementable) {
-      CUTLASS_TRACE_HOST("  CAN IMPLEMENT: Arguments or Problem Shape don't meet the requirements.\n");
-      return implementable;
-    }
-    implementable &= TileScheduler::can_implement(args.scheduler);
-    return implementable;
-  }
-
-  static size_t
-  get_workspace_size(Arguments const& args) {
-    return 0;
-  }
-
-  static cutlass::Status
-  initialize_workspace(Arguments const& args, void* workspace = nullptr, hggcStream_t stream = nullptr,
-    cutlass::HostAdapter* host_adapter = nullptr) {
-    return cutlass::Status::kSuccess;
-  }
-
-  // Computes the kernel launch grid shape based on runtime parameters
-  static dim3
-  get_grid_shape(Params const& params) {
-    return dim3(params.hw_info.cu_count, 1, 1);
-  }
-
-  static dim3
-  get_block_shape() {
-    return dim3(MaxThreadsPerBlock, 1, 1);
-  }
 
   CUTLASS_DEVICE
   void
@@ -435,17 +337,6 @@ public:
   };
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
-  // Device side arguments
-  struct Arguments {
-    GemmUniversalMode mode{};
-    ProblemShape problem_shape{};
-    MainloopArguments mainloop{};
-    EpilogueArguments epilogue{};
-    KernelHardwareInfo hw_info{};
-    TileSchedulerArguments scheduler{};
-    int32_t* signal{nullptr};
-  };
-
   // Kernel entry point API
   struct Params {
     GemmUniversalMode mode{};
@@ -461,99 +352,6 @@ public:
   //
   // Methods
   //
-
-  // Convert to underlying arguments. In this case, a simple copy for the aliased type.
-  static
-  Params
-  to_underlying_arguments(Arguments const& args, void* workspace, int* grouped_layout) {
-    CUTLASS_TRACE_HOST("to_underlying_arguments():");
-
-    auto problem_shape = args.problem_shape;
-    if constexpr (cutlass::gemm::kernel::detail::Has_SwapAB_v<CollectiveMainloop>) {
-      // swap M/N
-      cute::get<0>(problem_shape) = cute::get<1>(args.problem_shape);
-      cute::get<1>(problem_shape) = cute::get<0>(args.problem_shape);
-    }
-    auto problem_shape_MNKL = cute::append<4>(problem_shape, 1);
-
-    // Get SM count if needed, otherwise use user supplied SM count
-    int sm_count = args.hw_info.cu_count;
-    if (sm_count <= 0) {
-      CUTLASS_TRACE_HOST("  WARNING: Arguments do not include a valid SM count.\n"
-          "  For optimal performance, populate the arguments KernelHardwareInfo struct with the SM count.");
-      sm_count = KernelHardwareInfo::query_device_multiprocessor_count(args.hw_info.device_id);
-    }
-
-    CUTLASS_TRACE_HOST("to_underlying_arguments(): Setting persistent grid SM count to " << sm_count);
-
-    KernelHardwareInfo hw_info{args.hw_info.device_id, sm_count};
-
-    // Calculate workspace pointers
-    uint8_t* workspace_ptr = reinterpret_cast<uint8_t*>(workspace);
-    size_t workspace_offset = 0;
-
-    void* scheduler_workspace = workspace_ptr;
-    workspace_offset += TileScheduler::template get_workspace_size<ProblemShape, ElementAccumulator>(
-      args.scheduler, args.problem_shape, args.hw_info, NumMmaWarpGroups);
-    workspace_offset = cutlass::round_nearest(workspace_offset,  cutlass::MinWorkspaceAlignment);
-
-    void* epilogue_workspace = workspace_ptr + workspace_offset;
-    workspace_offset += CollectiveEpilogue::get_workspace_size(args.problem_shape, args.epilogue);
-    workspace_offset = cutlass::round_nearest(workspace_offset,  cutlass::MinWorkspaceAlignment);
-
-    void* mainloop_workspace = nullptr;
-    // Precompute the sub tiles numbers in epilogue, pass into tile scheduler.  Therefore it will be used
-    // in separate reduction scheme for streamk case, NumEpilogueSubTiles default value is 1, which means
-    // subtile will not be used, therefore separate reduction will not be enabled.
-    constexpr uint32_t NumEpilogueSubTiles = 1; //CollectiveEpilogue::get_store_pipe_increment(TileShape{});
-    TileSchedulerParams scheduler = TileScheduler::to_underlying_arguments(grouped_layout,
-      problem_shape_MNKL, TileShape{}, ClusterShape{}, hw_info, args.scheduler, scheduler_workspace, NumEpilogueSubTiles);
-
-    return {
-      args.mode,
-      problem_shape,
-      CollectiveMainloop::to_underlying_arguments(args.problem_shape, args.mainloop, mainloop_workspace),
-      CollectiveEpilogue::to_underlying_arguments(args.problem_shape, args.epilogue, epilogue_workspace),
-      hw_info,
-      scheduler,
-      workspace,
-      args.signal
-    };
-  }
-
-  static bool
-  can_implement(Arguments const& args) {
-    bool implementable = (args.mode == GemmUniversalMode::kGemm) or
-        (args.mode == GemmUniversalMode::kBatched && cute::rank(ProblemShape{}) == 4);
-    if (!implementable) {
-      CUTLASS_TRACE_HOST("CAN IMPLEMENT: Arguments or Problem Shape don't meet the requirements.\n");
-      return implementable;
-    }
-    implementable &= TileScheduler::can_implement(args.scheduler);
-    return implementable;
-  }
-
-  static size_t
-  get_workspace_size(Arguments const& args) {
-    return 0;
-  }
-
-  static cutlass::Status
-  initialize_workspace(Arguments const& args, void* workspace = nullptr, hggcStream_t stream = nullptr,
-    cutlass::HostAdapter* host_adapter = nullptr) {
-    return cutlass::Status::kSuccess;
-  }
-
-  // Computes the kernel launch grid shape based on runtime parameters
-  static dim3
-  get_grid_shape(Params const& params) {
-    return dim3(params.hw_info.cu_count, 1, 1);
-  }
-
-  static dim3
-  get_block_shape() {
-    return dim3(MaxThreadsPerBlock, 1, 1);
-  }
 
   CUTLASS_DEVICE
   void
@@ -1091,7 +889,7 @@ public:
                     __hg_fp8_e4m3* input_b,
                     float* scales_a,
                     float* scales_b,
-                    int* grouped_layout, int* block_m_info,
+                    int* grouped_layout,
                     int32_t shape_m, uint32_t expected_m,
                     hggcStream_t stream,
                     int num_sms, uint32_t smem_size, int32_t* signal = nullptr) {
@@ -1114,17 +912,7 @@ public:
 
         StrideA stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(shape_m, SHAPE_K, 1));
         StrideB stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(SHAPE_N, SHAPE_K, 1));
-        StrideD stride_D;
-        if constexpr (kGemmType == GemmType::BatchGemm) {
-          // BHD output: D[b,h,d] has offset b*H*D + h*D + d
-          // In the kernel's (batch=h, M=b, N=d) model:
-          //   row stride = H*D = kNumGroups * SHAPE_N
-          //   col stride = 1
-          //   batch stride = D = SHAPE_N
-          stride_D = StrideD{int64_t(kNumGroups) * SHAPE_N, cute::Int<1>{}, int64_t(SHAPE_N)};
-        } else {
-          stride_D = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(shape_m, SHAPE_N, 1));
-        }
+        auto stride_D = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(shape_m, SHAPE_N, 1));
         LayoutSFA layout_SFA;
         LayoutSFB layout_SFB;
         auto ScaleGranularityN = size<1>(ScaleGranularityShape{});
@@ -1134,14 +922,6 @@ public:
         layout_SFA = ScaleConfig::tile_atom_to_shape_SFA(make_shape(shape_m, SHAPE_N, SHAPE_K, 1));
         layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(make_shape(shape_m, SHAPE_N, SHAPE_K, 1));
 
-        int* layout_info = grouped_layout;
-        // compute block_m_info
-        if (TileScheduler::kIsNoPadPreprocessLayout) {
-            uint32_t block_size = max(32, next_power_of_two(kNumGroups));
-            computeBlockInfoKernel<BLOCK_M><<<1, block_size, 0, stream>>>(reinterpret_cast<const uint32_t*>(grouped_layout), kNumGroups, reinterpret_cast<uint32_t*>(block_m_info));
-            layout_info = block_m_info;
-        }
-
         cutlass::float_e4m3_t* converted_input_b = reinterpret_cast<cutlass::float_e4m3_t*>(input_b);
         cutlass::float_e4m3_t* converted_input_a = reinterpret_cast<cutlass::float_e4m3_t*>(input_a);
         cutlass::bfloat16_t* converted_output = reinterpret_cast<cutlass::bfloat16_t*>(gmem_d);
@@ -1149,30 +929,24 @@ public:
         cutlass::KernelHardwareInfo hw_info;
         hw_info.device_id = 0;
         hw_info.cu_count = num_sms * max_blocks_per_cu;
-        typename GemmKernel::Arguments arguments{
-          cutlass::gemm::GemmUniversalMode::kGemm,
-          {shape_m, SHAPE_N, SHAPE_K, 1},
-          {converted_input_a, stride_A, converted_input_b, stride_B, 4,
-           scales_a, layout_SFA, scales_b, layout_SFB},
-          {
-            {1, 0},
-            nullptr, stride_D,
-            converted_output, stride_D
-          },
-          hw_info, {}, signal
+        // Both grouped projections use the native Actlize collectives without workspace.
+        auto shape = cute::make_shape(shape_m, SHAPE_N, SHAPE_K, 1);
+        auto scheduled = shape;
+        if constexpr (cutlass::gemm::kernel::detail::Has_SwapAB_v<CollectiveMainloop>) {
+            cute::get<0>(scheduled) = SHAPE_N;
+            cute::get<1>(scheduled) = shape_m;
+        }
+        typename GemmKernel::Params params{
+            cutlass::gemm::GemmUniversalMode::kGemm, scheduled,
+            CollectiveMainloop::to_underlying_arguments(shape,
+                {converted_input_a, stride_A, converted_input_b, stride_B, 4,
+                 scales_a, layout_SFA, scales_b, layout_SFB}, nullptr),
+            CollectiveEpilogue::to_underlying_arguments(shape,
+                {{1, 0}, nullptr, stride_D, converted_output, stride_D}, nullptr),
+            hw_info, {static_cast<uint32_t>(cute::get<0>(scheduled)), grouped_layout}, nullptr, signal
         };
-        // Using the arguments, query for extra workspace required for matrix multiplication computation
-        size_t workspace_size = GemmKernel::get_workspace_size(arguments);
-
-        // Allocate workspace memory
-        // // cutlass::device_memory::allocation<uint8_t> workspace(workspace_size);
-        // cutlass::DeviceAllocation<uint8_t> workspace(workspace_size);
-
-        // evt realization must construct evt params on device, can't use GemmUniversalAdapter
-        typename GemmKernel::Params params = GemmKernel::to_underlying_arguments(arguments, nullptr, layout_info);
-
-        dim3 const block = GemmKernel::get_block_shape();
-        dim3 const grid = GemmKernel::get_grid_shape(params);
+        dim3 const block = GemmKernel::MaxThreadsPerBlock;
+        dim3 const grid = hw_info.cu_count;
         int sharemem_size = GemmKernel::SharedStorageSize;
         cutlass::device_kernel<GemmKernel><<<grid, block, sharemem_size, stream>>>(params);
 

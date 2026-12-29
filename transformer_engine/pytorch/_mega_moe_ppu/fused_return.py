@@ -1,4 +1,5 @@
 """Scatter expert outputs into the Zero-CTA return buffer."""
+import os
 from functools import lru_cache
 from pathlib import Path
 import hashlib,fcntl
