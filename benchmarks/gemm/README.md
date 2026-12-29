@@ -556,3 +556,27 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+### Training with native PPU Zero-CTA MegaMoE
+
+Install the adapter on a TP1 MCore MoE layer before DDP and optimizer setup.
+It expects grouped, bias-free experts with BF16 parameters and FP32 main
+gradients. It overlaps two chunks of expert traffic with the shared expert
+and reuses registered PCCL workspaces across training steps.
+
+```python
+from transformer_engine.pytorch.mega_moe import convert_zero_cta_moe, close_zero_cta_workspaces
+
+restore = convert_zero_cta_moe(moe_layer)
+output, _ = moe_layer(hidden_states)
+output.backward(output_gradient)
+# After the last backward, on all healthy ranks, before process group teardown:
+restore()
+close_zero_cta_workspaces()
+```
+
+The training pipeline uses the maintained PPU runtime with its PCCL window
+and live-dispatch libraries, DeepGEMM headers and SwiGLU backend. The tuned
+FP8 schedules use one UE8M0 or BF16 scale per token per 128 channels. Weights
+use 128×128 blocks. The measured schedule uses FP8 FC1 weight gradients and
+BF16 FC2 weight gradients. Both save FC1 for backward.
