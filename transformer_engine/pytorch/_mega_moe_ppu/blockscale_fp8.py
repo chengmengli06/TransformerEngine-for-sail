@@ -22,7 +22,10 @@ def enabled():
 @lru_cache(None)
 def extension():
     from torch.utils.cpp_extension import load
+    from transformer_engine.common import _get_shared_object_file
 
+    # Torch extensions use the CUDA-translated headers installed with TE core.
+    headers = Path(_get_shared_object_file("core")).resolve().parents[1] / "include/cutlass3"
     paired = os.environ.get("MEGA_MOE_FP8_PAIRED_DECODE") == "1"
     flags = ["-O3", "-no-simt"]
     if paired:
@@ -30,6 +33,7 @@ def extension():
     return load(
         name="mega_moe_blockscale_fp8_reblock_compact_dp_paired_cuda" if paired else "mega_moe_blockscale_fp8_reblock_compact_dp_cuda",
         sources=[str(Path(__file__).parent / "csrc/blockscale_fp8.cu")],
+        extra_include_paths=[str(headers)],
         extra_cuda_cflags=flags,
         verbose=False,
     )

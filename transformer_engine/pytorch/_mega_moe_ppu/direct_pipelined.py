@@ -595,8 +595,11 @@ class DirectPipelinedExperts(torch.autograd.Function):
         def pack_token_x(last_rows):
             if len(compressed_x) != 4:
                 raise ValueError("Per-token prepacking requires two compressed segments")
-            stream = _dy_wgrad_pack_stream(x.device)
-            stream.wait_stream(main)
+            # The final FC2 return runs on comm. Keep late packing on main
+            # so it can start immediately after FC2 without a third stream.
+            stream = main if token_pack_stage is None else _dy_wgrad_pack_stream(x.device)
+            if stream != main:
+                stream.wait_stream(main)
             inputs = (*compressed_x, saved[3], last_rows)
             with torch.cuda.stream(stream):
                 packed = blockscale_fp8.extension().prepack_token_wgrad(
@@ -774,7 +777,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
             output = extension().sum_with_shared(returned, pos, shared.view_as(x))
         else:
             output, _ = extension().sum(returned, pos, x.shape[1], with_probability=not fuse_return_metadata)
-        if overlap_pack:
+        if overlap_pack and pack_stream != main:
             main.wait_stream(pack_stream)
             for tensor in packed_x:
                 tensor.record_stream(main)

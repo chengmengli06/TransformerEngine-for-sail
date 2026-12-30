@@ -12,10 +12,8 @@ def kernel(n, k, experts, config, dense_payload=False):
     _, bm, bn, bk, wm, wn, stages, smem = config
     header_bytes = 0 if dense_payload else 16
     source = f"""
-#define NVTE_MOE_WIRE_HEADER_BYTES {header_bytes}
-#include <deep_gemm/impls/fp8_gemm.cuh>
-using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
-                            {experts},{stages}>;
+#include <zero_cta_fp8.cuh>
+using Gemm = moe_gemm::BlockScaled<{n},{k},{bm},{bn},{wm},{wn},{experts},{stages},{header_bytes}>;
 extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* inverse,
     void* counts,int m,int sms,void* stream,int& return_code){{
  return_code = Gemm::run(reinterpret_cast<__ppu_bfloat16*>(static_cast<char*>(wire)+{header_bytes}),

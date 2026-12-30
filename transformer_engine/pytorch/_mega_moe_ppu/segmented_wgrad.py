@@ -10,32 +10,31 @@ import hashlib
 INFO={}
 CALLS=Counter()
 KERNEL_SOURCE=r'''
-using Seg=moe_gemm::WgradKernel<256,256,64,3,2>;
+using Seg=moe_gemm::WgradKernel<256,256,2>;
 struct Inputs { const int64_t* table; void*const* d1; void*const* d2; int chunks,experts; };
 __global__ __launch_bounds__(Seg::kThreads,1) void segmented_pair_kernel(Inputs in){
  extern __shared__ char smem[];
- const int warp=__shfl_sync(0xffffffff,threadIdx.x/32,0),lane=threadIdx.x%32;
- const int wr=warp/Seg::kWarpsN,wc=warp%Seg::kWarpsN;
- const int BM=Seg::kWarpsM*64,BN=Seg::kWarpsN*64;
+ constexpr int BM=Seg::BM, BN=Seg::BN;
  const int atiles=(1024/BM)*(2048/BN),btiles=(2048/BM)*(512/BN);
  const int first=in.experts*atiles,total=first+in.experts*btiles;
  for(int task=blockIdx.x;task<total;task+=gridDim.x){
   const bool fc1=task<first;const int t=fc1?task:task-first,tpe=fc1?atiles:btiles;
   const int e=t/tpe,tile=t-e*tpe,mo=fc1?1024:2048,no=fc1?2048:512;
   const int m0=(tile/(no/BN))*BM,n0=(tile%(no/BN))*BN;
-  moe_gemm::WgradParams p{};
-  p.G=in.experts;p.Mo=mo;p.No=no;p.Dtab=fc1?in.d1:in.d2;
-  float acc[Seg::kMM][Seg::kMN][8];bool any=false;
-  for(int c=0;c<in.chunks;++c){
-   const int64_t* row=in.table+c*5;
-   p.dY=(const moe_gemm::bf16w*)(fc1?row[0]:row[2]);
-   p.X=(const moe_gemm::bf16w*)(fc1?row[1]:row[3]);p.row_off=(const int*)row[4];
-   const int row0=__ldg(p.row_off+e),rows=__ldg(p.row_off+e+1)-row0,kt=(rows+63)/64;
-   if(c==0)Seg::mainloop<false>(p,smem,p.dY+(int64_t)row0*mo,p.X+(int64_t)row0*no,rows,m0,n0,0,kt,warp,wr,wc,acc);
-   else Seg::mainloop<true>(p,smem,p.dY+(int64_t)row0*mo,p.X+(int64_t)row0*no,rows,m0,n0,0,kt,warp,wr,wc,acc);
-   any|=kt>0;
+  auto acc = Seg::fragment();
+  bool any = false;
+  for (int c=0; c<in.chunks; ++c) {
+    const int64_t* row = in.table + c*5;
+    const auto* offsets = reinterpret_cast<const int*>(row[4]);
+    const int begin = offsets[e], count = offsets[e+1] - begin;
+    if (!count) continue;
+    const auto* dy = reinterpret_cast<const moe_gemm::bf16*>(row[fc1 ? 0 : 2]);
+    const auto* x = reinterpret_cast<const moe_gemm::bf16*>(row[fc1 ? 1 : 3]);
+    Seg::reduce(acc, smem, dy + int64_t(begin)*mo, x + int64_t(begin)*no,
+                mo, no, count, m0/BM, n0/BN);
+    any = true;
   }
-  if(any)Seg::store_staged(p,smem,e,m0,n0,warp,wr,wc,lane,acc);
+  if (any) Seg::store(acc, (fc1 ? in.d1 : in.d2)[e], mo, no, m0/BM, n0/BN, smem);
  }
 }
 '''
@@ -44,8 +43,8 @@ __global__ __launch_bounds__(Seg::kThreads,1) void segmented_pair_kernel(Inputs 
 def kernel_source(block_m=256,block_n=256):
     if (block_m,block_n) not in ((256,256),(128,256),(256,128)):
         raise ValueError('Unsupported segmented wgrad tile')
-    return KERNEL_SOURCE.replace('using Seg=moe_gemm::WgradKernel<256,256,64,3,2>;',
-        f'using Seg=moe_gemm::WgradKernel<{block_m},{block_n},64,3,2>;')
+    return KERNEL_SOURCE.replace('using Seg=moe_gemm::WgradKernel<256,256,2>;',
+        f'using Seg=moe_gemm::WgradKernel<{block_m},{block_n},2>;')
 
 
 
@@ -53,7 +52,7 @@ def kernel_source(block_m=256,block_n=256):
 def kernel(block_m=256,block_n=256,inline_chunks=0,fc2_only=False):
     import torch
     from . import grouped_gemm as compiler
-    source='#define BF16_HGRTC\n#include <deep_gemm/impls/bf16_grouped_wgrad.cuh>\n'+kernel_source(block_m,block_n)+r'''
+    source='#include <zero_cta_bf16.cuh>\n'+kernel_source(block_m,block_n)+r'''
 extern "C" void launch(void* table,void* d1,void* d2,int chunks,int experts,int grid,void* stream,int& return_code){
  static bool configured=false;
  if(!configured){return_code=hggcFuncSetAttribute(segmented_pair_kernel,hggcFuncAttributeMaxDynamicSharedMemorySize,Seg::kSmem);if(return_code)return;configured=true;}

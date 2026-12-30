@@ -33,13 +33,12 @@ class ScatterExtension:
         k=1024 if transpose else 512
         header_bytes = 0 if dense_payload else 16
         stride_bf16 = 2048 + header_bytes // 2
-        code=f'''#define BF16_HGRTC
-#define NVTE_MOE_SCATTER
-#include <deep_gemm/impls/bf16_grouped_cute_free.cuh>
-using Kernel=moe_gemm::GroupedKernel<{bm},{bn},64,64,64,{st},true,{'true' if overlap else 'false'},{'true' if fullpro else 'false'},true,{'true' if transpose else 'false'}>;
+        code=f'''#define NVTE_MOE_SCATTER
+#include <zero_cta_bf16.cuh>
+using Kernel=moe_gemm::Projection<{bm},{bn},{st},{int(transpose)},2048,{k}>;
 extern "C" __global__ __launch_bounds__(Kernel::kThreads,{ctas}) void scatter_kernel(moe_gemm::GroupedParams p){{extern __shared__ char smem[];Kernel::run(p,smem);}}
 extern "C" void launch(void* x,void* table,void* rows,void* tiles,void* wire,void* inverse,int g,int sms,void* stream,int& return_code){{
- moe_gemm::GroupedParams p{{(const moe_gemm::bf16*)x,nullptr,(const moe_gemm::bf16*const*)table,(moe_gemm::bf16*)((char*)wire+{header_bytes}),(const int*)rows,(const int*)tiles,g,2048,{k},(const int*)inverse,{stride_bf16},0}};
+ moe_gemm::GroupedParams p{{(const moe_gemm::bf16*)x,(const moe_gemm::bf16*const*)table,(moe_gemm::bf16*)((char*)wire+{header_bytes}),(const int*)rows,(const int*)tiles,g,2048,{k},(const int*)inverse,{stride_bf16}}};
  static bool configured=false;
  if(!configured){{return_code=hggcFuncSetAttribute(scatter_kernel,hggcFuncAttributeMaxDynamicSharedMemorySize,Kernel::kSmem);if(return_code)return;configured=true;}}
  scatter_kernel<<<sms*{ctas},Kernel::kThreads,Kernel::kSmem,(hggcStream_t)stream>>>(p);

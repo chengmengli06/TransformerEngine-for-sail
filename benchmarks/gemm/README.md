@@ -579,105 +579,67 @@ close_zero_cta_workspaces()
 ```
 
 The native training path uses the PPU runtime's PCCL exchange libraries,
-the TurboX SwiGLU backend and the PPU SDK compiler. Zero-CTA now builds grouped
-GEMMs from a bundled MIT-licensed subset of DeepGEMM (see
-`transformer_engine/pytorch/_mega_moe_ppu/csrc/include/LICENSE`). It uses the
-Actlize submodule in a source checkout and ships those headers in the wheel.
-This removes the external DeepGEMM package, header-path configuration and
-installed-header hash checks. FP8 uses a separate UE8M0 or BF16 scale
-per token per 128 channels and 128×128 expert weight blocks. The tuned training
-schedule uses FP8 FC1 weight gradients and BF16 FC2 weight gradients.
+the TurboX SwiGLU backend and the PPU SDK compiler. Zero-CTA builds BF16 projections and
+weight gradients with the TE grouped RTC overlay. Segments share one register
+fragment until the final gradient store. The FP8 path uses the Actlize
+block-scale collective. The previous port drained the pipeline after
+each 128-column tile in the large FP8 FC2 projection. For N=2048, K=512
+and at least 1,024 rows of capacity per expert, the CUTLASS path now
+uses 64×128×128 tiles and 32×64 warps. It keeps two shared-memory stages
+across four adjacent output tiles, as in the original implementation.
+The isolated scatter replay matched the original output bit for bit. The wheel includes the overlay and Actlize
+headers. The former bundled DeepGEMM kernels have been removed. FP8 uses one scale per token
+and 128 channels, with 128×128 blocks for expert weights. Both UE8M0 and
+BF16 token scales are supported.
 
-### Zero-CTA wheel checks
+### Zero-CTA training checks
 
-The EP8, 16K full-layer replay at revision 1e250dd used the repository PPU
-build preset and the wheel's Actlize headers. A fixture-side Megatron adapter
-supplied the shared-expert and router pieces. Across 80 interleaved samples
-per arm, median training times were 15.166 ms for BF16 and 14.713 / 14.694 ms
-for tokenwise FP8 with UE8M0 / BF16 scales. The latter schedules unpack after
-FC1. All nine native adapter tests passed.
+The EP8 fixture runs 16,384 tokens per rank with 32 local experts and two
+routing chunks. It saves FC1 activations. Each schedule runs five warmups
+and four repeats of 20 paired steps. The total includes routing, packing,
+communication, shared experts, forward and backward. The FP8 schedules use
+FP8 FC1 and BF16 FC2 weight gradients.
 
-The next size reduction removes the dense BF16 scheduler, the generic dense
-kernel, two dense epilogues, and the dense template alias. The projections
-instantiate the packed mainloop directly. Scatter and SwiGLU gradients select
-their stores at compile time. This eliminates runtime rewriting of BF16 and
-FP8 headers. On PPU, the staged BF16 scatter preserved both permutations and
-packet headers and the SwiGLU adjoint matched autograd. FP8 scatter preserved
-the 16-byte header and matched the headerless path with empty experts.
+The incremental JIT replay reused the existing native bindings. Two
+launches contributed 160 observations per schedule. Each observation
+uses the maximum time over eight ranks and excludes the optimizer.
 
-The smaller wheel at c95d2c8 passed all 12 adapter cases using its packaged
-headers on the PPU host. For the same complete EP8 replay, timings below
-are milliseconds per layer. The first and second runs of each wheel were
-separate processes. Every replay qualified all schedules. The router hashes
-matched on all eight ranks. The first slim run had a longer quantize_wgrad
-interval on the overlapping stream in the captured profile (1.203 vs 0.325 ms
-on repeat). This interval includes contention and the profile alone cannot
-attribute it to a change in arithmetic.
+| Default schedule | Forward (ms) | Backward (ms) | Step (ms) | Original warm step (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 6.80489 | 8.37090 | 15.17445 | 15.17364 |
+| FP8 with UE8M0 scales | 6.23355 | 8.40492 | 14.64165 | 14.65061 |
+| FP8 with BF16 scales | 6.22465 | 8.40099 | 14.62833 | 14.64461 |
 
-| Wheel | BF16 | FP8 UE8M0 | FP8 BF16 scales |
-|---|---:|---:|---:|
-| Parent first | 15.166 | 14.713 | 14.694 |
-| Smaller first | 15.251 | 15.226 | 15.219 |
-| Smaller repeat | 15.173 | 14.661 | 14.674 |
-| Parent repeat | 15.156 | 14.689 | 14.684 |
+All nine schedules passed the numerical checks. Across 27 device
+medians and nine wall-time medians, the largest slowdown was BF16
+forward at 0.825% against the historical run and 0.706% against the
+two pooled reference launches. Step medians are measured independently.
 
-The BF16 output and input gradients matched on the two repeated runs. Sampled
-expert weight gradients varied across runs, including two runs of the parent
-wheel. The largest sampled relative L2 difference on the repeat was 0.054
-for expert weights. Check the numerical tolerances and schedule controls
-before using these numbers as a performance reference.
+With late FP8 packing on a third stream, packing could start after
+the final return transfer had already finished. The late path now
+packs on the FC2 stream while the communication stream returns the
+last chunk. Packing scheduled earlier after FC1 keeps its own stream.
 
-The packed-only FP8 launcher uses the Actlize device entry point and sends
-expert counts directly to its persistent scheduler. It checks the SDK's
-occupancy and dynamic shared-memory return codes. No padded, masked, or
-batch-specific scheduler is needed. The wheel contains 13 derived headers.
-All 12 adapter tests passed. The packed and scatter projections matched the
-previous kernels bitwise for the uneven and balanced test inputs.
+In the packed BF16 projection, scanning the expert offsets on each tile
+added dependent loads. For up to 32 local experts the warp now holds
+the row and tile bounds and expert weight addresses in registers. A
+ballot counts completed experts, including empty ones. The selected
+lane broadcasts its weight address so each tile avoids a dependent
+load. Larger groups retain the table scan.
+The projection also passes its known width and reduction depth to
+`NvteNativeGrouped`. The previous binding left both parameters at zero,
+so the kernel handled those dimensions at runtime. In the isolated
+32-expert replay against the original kernels, FC1 and FC2 returned
+identical BF16 values. Across three paired trials FC1 was 0.93–1.02%
+faster and FC2 was 1.04–1.42% faster.
 
-| Complete EP8 replay, 16K per rank | BF16 | FP8 UE8M0 | FP8 BF16 scales |
-|---|---:|---:|---:|
-| Packed first (ms) | 15.157 | 15.244 | 15.227 |
-| Packed repeat (ms) | 15.178 | 14.673 | 14.649 |
+The three-stage projections separate steady loads from the two loads
+that can cross an expert boundary. Two-stage FC2 keeps one transfer in
+flight. The weight gradient accumulates both chunks in FP32 before a
+single store. The adapter tests cover changing device offsets, short and
+empty experts, single-row tails and both return layouts.
 
-Each run used the same 80-pair qualification and the fixture-side shared
-expert adapter. All router hashes matched and no schedule failed the numerical
-threshold. The maximum schedule error relative to its limit was 0.77.
-
-The BF16 expert-gradient launchers use whole-tile ownership and pointer
-tables. Removing the unused stream-K scheduler and dense destination paths
-leaves the split-chunk reduction in registers. On PPU1.5 the FP32 accumulate,
-FP32 overwrite and BF16 overwrite paths reproduced the packed wheel bitwise.
-For 32,768 rows across 16 uneven experts, paired graph replays of the
-1024x2048 and 2048x512 FP32 accumulate kernels gave 0.528 and 0.304 ms
-versus 0.532 and 0.306 ms before pruning. The 13 adapter cases passed using
-the candidate sources and the packed wheel's native bindings.
-
-At d2edd38 the freshly built wheel passed all 13 tests. With the same fixture
-and routing, both occurrences of the 80-pair EP8 replay passed all schedule
-controls. All eight rank routing hashes matched the parent. The table gives
-median device times in milliseconds. Each scale format uses its fastest
-qualifying schedule in that run. A median total need not equal the individual
-phase medians.
-
-| Precision | First F / B | First total | Repeat F / B | Repeat total |
-|---|---:|---:|---:|---:|
-| BF16 | 6.760 / 8.419 | 15.176 | 6.785 / 8.424 | 15.216 |
-| FP8 UE8M0 | 6.245 / 8.440 | 14.707 | 6.244 / 8.440 | 14.679 |
-| FP8 BF16 scales | 6.246 / 8.440 | 14.703 | 6.247 / 8.437 | 14.679 |
-
-The largest sampled relative L2 errors against BF16 for these schedules were
-0.07443 (UE8M0) and 0.07252 (BF16 scales). The speedup comes from forward.
-The package ships 12 derived kernel headers. The direct native Actlize path
-remains slower on standalone ragged BF16 projections, so the staged epilogue
-continues to use the specialized PPU mainloop.
-
-The static-gradient wheel passed the full 13-case suite. Two 16K EP8
-complete-layer runs measured 15.176 / 15.216 ms BF16, 14.707 / 14.679 ms
-FP8 UE8M0 and 14.703 / 14.679 ms FP8 BF16 scales. Removing the orphaned
-dense epilogue after that replay leaves 11 headers reachable from the three
-grouped GEMM entry points. The header test checks this closure recursively.
-
-The FP8 weight-gradient JIT now instantiates the Actlize scaled collective
-directly. Its cache tracks the SDK mainloop and generated scale overlays.
-The native PPU tests passed with UE8M0 and BF16 scales after removing the
-transitive forward-kernel include and all derived include paths for wgrad.
+All 18 adapter tests passed with the candidate sources and native
+wheel bindings. In a separate experiment with FP8 FC2 weight gradients,
+two controls qualified but six overlapping schedules failed the expert
+gradient check. The table covers the production mixed-precision path.

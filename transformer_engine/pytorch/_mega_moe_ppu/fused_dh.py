@@ -10,11 +10,10 @@ def kernel():
     from . import grouped_gemm as compiler
 
     source = r"""
-#define BF16_HGRTC
 #define NVTE_MOE_SWIGLU_GRAD
-#include <deep_gemm/impls/bf16_grouped_cute_free.cuh>
+#include <zero_cta_bf16.cuh>
 """+r'''
-using Kernel = moe_gemm::GroupedKernel<256,256,64,64,64,3,true,true,true,false,true>;
+using Kernel = moe_gemm::Projection<256,256,3,true,512,2048>;
 using BF = moe_gemm::bf16;
 
 extern "C" __global__ __launch_bounds__(Kernel::kThreads,1)
@@ -40,9 +39,9 @@ extern "C" void launch(void* x, void* table, void* rows, void* tiles,
    configured = true;
  }
  const auto queue = (hggcStream_t)stream;
- moe_gemm::GroupedParams p{(const BF*)x,nullptr,(const BF* const*)table,(BF*)dz,
+ moe_gemm::GroupedParams p{(const BF*)x,(const BF* const*)table,(BF*)dz,
      (const int*)rows,(const int*)tiles,g,512,2048,(const BF*)z,(const float*)prob,
-     (BF*)h,(float*)partial,0};
+     (BF*)h,(float*)partial};
  grouped_dh_swiglu_kernel<<<sms, Kernel::kThreads, Kernel::kSmem, queue>>>(p);
  partial_swiglu_dp_sum<<<(capacity + 15) / 16, 128, 0, queue>>>(
      (const float*)partial,(const int*)rows,g,(float*)dp);

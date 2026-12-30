@@ -2,15 +2,12 @@
 
 def gemm_config(n,k,transpose,preset='default'):
     if preset not in ('default','compact'):raise ValueError('Unknown MegaMoE GEMM occupancy preset')
-    config=dict(block_m=256,block_n=256,block_k=64,warp_m=64,warp_n=64,stages=3)
-    if k<=512 and n%128==0:config.update(block_n=128,stages=2,cont=True,ctas_per_cu=2)
-    elif k<=1024:config.update(cont=True)
-    else:config.update(overlap=True,fullpro=True)
-    if preset=='compact':
-        if n%128:raise ValueError('Compact GEMM requires complete 128-column tiles')
-        config.update(block_n=128,stages=2,ctas_per_cu=2)
-    if n%config['block_n']:config['block_n']=next((s for s in (128,64) if n%s==0),64)
-    if (k+63)//64<config['stages']:config['cont']=False
+    if preset == "compact" and n % 128:
+        raise ValueError("Compact GEMM requires complete 128-column tiles")
+    if (k <= 512 or preset == "compact") and n % 128 == 0:
+        return dict(block_m=256, block_n=128, stages=2, ctas_per_cu=2)
+    width = next((size for size in (256, 128) if n % size == 0), 64)
+    config = dict(block_m=256, block_n=width, stages=3)
     return config
 
 

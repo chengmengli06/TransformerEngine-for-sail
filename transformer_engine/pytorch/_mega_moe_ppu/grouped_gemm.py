@@ -4,6 +4,7 @@ import ctypes
 import fcntl
 import hashlib
 import subprocess
+import shutil
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,15 +21,28 @@ def actlize():
     return INCLUDE.parents[4] / "3rdparty/actlize/include"
 
 
+def rtc_headers():
+    packaged = INCLUDE / "rtc"
+    if packaged.is_dir():
+        return packaged
+    return INCLUDE.parents[3] / "common/gemm/actlize_overlay/include"
+
+
 def get_num_sms():
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
 @lru_cache(None)
-def header_digest():
-    digest = hashlib.sha256()
-    for path in sorted(INCLUDE.rglob("*.cuh")):
-        digest.update(path.read_bytes())
+def header_digest(bf16):
+    header = "zero_cta_bf16.cuh" if bf16 else "zero_cta_fp8.cuh"
+    digest = hashlib.sha256((INCLUDE / header).read_bytes())
+    digest.update((INCLUDE / "zero_cta_scatter.cuh").read_bytes())
+    if bf16:
+        for path in sorted(rtc_headers().rglob("*.hpp")):
+            digest.update(path.read_bytes())
+        digest.update((actlize() / "ppu_include.hpp").read_bytes())
+    else:
+        digest.update((actlize() / "cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp").read_bytes())
     return digest.digest()
 
 
@@ -48,7 +62,8 @@ def build(name, args, code):
         tuning.append("-ppu-simt-branch=false")
     for flag in tuning:
         flags.extend(["-Xllvm", flag])
-    key = hashlib.sha256(header_digest())
+    bf16 = "#include <zero_cta_bf16.cuh>" in code
+    key = hashlib.sha256(header_digest(bf16))
     key.update(str((compiler.stat().st_mtime_ns, flags, code)).encode())
     directory = Path(get_default_build_root()) / "te_zero_cta" / key.hexdigest()
     directory.mkdir(parents=True, exist_ok=True)
@@ -57,6 +72,10 @@ def build(name, args, code):
         with (directory / "build.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not lib.exists():
+                if bf16:
+                    # Quoted paths in the umbrella must resolve TE's overrides first.
+                    shutil.copyfile(actlize() / "ppu_include.hpp", directory / "ppu_include.hpp")
+                    flags[:0] = ["-I" + str(directory), "-I" + str(rtc_headers())]
                 src = directory / "kernel.cu"
                 src.write_text(code)
                 tmp = lib.with_suffix(".tmp.so")
@@ -81,18 +100,17 @@ def build(name, args, code):
 @lru_cache(None)
 def _bf16_kernel(ctas, template, wgrad):
     if wgrad:
-        header = "bf16_grouped_wgrad"
+        header = "wgrad"
         params = "WgradParams"
-        values = """(const moe_gemm::bf16w*)a, (const moe_gemm::bf16w*)b,
+        values = """(const moe_gemm::bf16*)a, (const moe_gemm::bf16*)b,
                     (void* const*)table, rows, g, m, n"""
     else:
-        header = "bf16_grouped_cute_free"
+        header = "projection"
         params = "GroupedParams"
-        values = """(const moe_gemm::bf16*)a, nullptr, (const moe_gemm::bf16*const*)table,
+        values = """(const moe_gemm::bf16*)a, (const moe_gemm::bf16*const*)table,
                     (moe_gemm::bf16*)b, rows, tiles, g, m, n"""
     source = f"""
-#define BF16_HGRTC
-#include <deep_gemm/impls/{header}.cuh>
+#include <zero_cta_bf16.cuh>
 using Kernel = moe_gemm::{template};
 extern "C" __global__ __launch_bounds__(Kernel::kThreads,{ctas})
 void grouped(moe_gemm::{params} p) {{
@@ -114,15 +132,13 @@ extern "C" void launch(void* a, void* b, void* table, int* rows, int* tiles,
     return build(header, args, source)
 
 
-def grouped_bf16(x, output, rows, tiles, pointers, transpose, block_m, block_n, block_k,
-                 warp_m, warp_n, stages, cont=False, overlap=False, fullpro=False,
+def grouped_bf16(x, output, rows, tiles, pointers, transpose, block_m, block_n, stages,
                  ctas_per_cu=1):
     if x.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
         raise TypeError("Grouped BF16 requires BF16 operands and output")
     if not x.size(0):
         return
-    template = (f"GroupedKernel<{block_m},{block_n},{block_k},{warp_m},{warp_n},{stages},"
-                f"true,{int(overlap)},{int(fullpro and overlap)},{int(cont)},{int(transpose)}>")
+    template = f"Projection<{block_m},{block_n},{stages},{int(transpose)},{output.size(1)},{x.size(1)}>"
     launch = _bf16_kernel(ctas_per_cu, template, False)
     launch(x, output, pointers, rows, tiles, pointers.numel(), output.size(1), x.size(1),
            get_num_sms(), torch.cuda.current_stream())
@@ -132,7 +148,7 @@ def grouped_wgrad(dy, x, out, rows, pointers, accumulate, block_m, block_n):
     mode = 2 if accumulate else int(out.dtype == torch.float32)
     if out.dtype != torch.float32 and (accumulate or out.dtype != torch.bfloat16):
         raise ValueError("Accumulation requires FP32 expert gradients")
-    template = f"WgradKernel<{block_m},{block_n},64,3,{mode}>"
+    template = f"WgradKernel<{block_m},{block_n},{mode}>"
     launch = _bf16_kernel(1, template, True)
     launch(dy, x, pointers, rows, rows, pointers.numel(), dy.size(1), x.size(1),
            get_num_sms(), torch.cuda.current_stream())
@@ -174,9 +190,8 @@ def fp8_config(rows, experts, n, k):
 def _fp8_kernel(n, k, experts, config):
     _, bm, bn, bk, wm, wn, stages, smem = config
     code = f"""
-#include <deep_gemm/impls/fp8_gemm.cuh>
-using Gemm=deep_gemm::Fp8Gemm<{n},{k},{bm},{bn},{bk},{wm},{wn},{smem[2]},{smem[1]},
-                              {experts},{stages}>;
+#include <zero_cta_fp8.cuh>
+using Gemm = moe_gemm::BlockScaled<{n},{k},{bm},{bn},{wm},{wn},{experts},{stages},-1>;
 extern "C" void launch(void* a,void* sa,void* b,void* sb,void* out,int* counts,
                        int m,int sms,void* stream,int& status) {{
     status = Gemm::run(static_cast<__ppu_bfloat16*>(out),static_cast<__hg_fp8_e4m3*>(a),

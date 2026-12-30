@@ -62,6 +62,8 @@ class BuildPy(build_py):
             for relative in ("include", "tools/util/include"):
                 shutil.copytree(source / relative, target / relative, dirs_exist_ok=True)
             shutil.copy2(source / "LICENSE.txt", target)
+            overlay = Path(__file__).parent / "transformer_engine/common/gemm/actlize_overlay/include"
+            shutil.copytree(overlay, target.parent / "rtc", dirs_exist_ok=True)
 
 
 class TimedBdist(bdist_wheel):

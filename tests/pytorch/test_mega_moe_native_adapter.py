@@ -65,7 +65,7 @@ def test_native_main_grad_contract(monkeypatch):
 
 
 def test_zero_cta_packaged_headers():
-    """Every transitive vendor include must resolve inside the installed package."""
+    """Ship the TE overlay and Actlize without a second kernel implementation."""
     import re
 
     from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
@@ -74,17 +74,11 @@ def test_zero_cta_packaged_headers():
     for path in ("cutlass/arch/memory_ppu.h", "cute/tensor.hpp",
                  "cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp"):
         assert (gemm.actlize() / path).is_file(), path
-    pending = [gemm.INCLUDE / "deep_gemm/impls" / (name + ".cuh")
-               for name in ("bf16_grouped_cute_free", "bf16_grouped_wgrad", "fp8_gemm")]
-    required = set()
-    while pending:
-        header = pending.pop()
-        if header in required:
-            continue
-        required.add(header)
-        for path in re.findall(r'^\s*#include [<"](deep_gemm/[^>"]+)', header.read_text(), re.M):
-            pending.append(gemm.INCLUDE / path)
-    assert required == set((gemm.INCLUDE / "deep_gemm").rglob("*.cuh"))
+    assert (gemm.rtc_headers() / "cutlass/gemm/kernel/nvte_grouped_tensor.hpp").is_file()
+    assert not (gemm.INCLUDE / "deep_gemm").exists()
+    package = gemm.INCLUDE.parents[1]
+    for path in [*package.glob("*.py"), *gemm.INCLUDE.glob("*.cuh")]:
+        assert not re.search(r"deep_?gemm", path.read_text(), re.I), path
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU required")
@@ -124,6 +118,17 @@ def test_zero_cta_grouped_experts_without_deep_gemm(monkeypatch):
         gemm.grouped_wgrad(dy, x, dw, rows, pointers(dw), step == 2, 256, 256)
         torch.testing.assert_close(dw, ref * step, atol=0.001, rtol=0.001)
 
+    # Reuse the graph with changed device offsets, including an empty first expert.
+    ptr = pointers(dw)
+    replay = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(replay):
+        gemm.grouped_wgrad(dy, x, dw, rows, ptr, False, 256, 256)
+    rows[1] = 0
+    replay.replay()
+    assert not dw[0].count_nonzero()
+    torch.testing.assert_close(dw[1], dy.float().T @ x.float(), atol=0.001, rtol=0.001)
+    rows[1] = splits[0]
+
     a = x.to(torch.float8_e4m3fn)
     b = w.to(torch.float8_e4m3fn)
     sa = torch.rand(512, 16, device="cuda") * 0.2
@@ -134,6 +139,54 @@ def test_zero_cta_grouped_experts_without_deep_gemm(monkeypatch):
     bq = b.float() * sb.repeat_interleave(128, 1).repeat_interleave(128, 2)
     expected = torch.cat([v @ u.T for v, u in zip(aq.split(splits), bq)])
     torch.testing.assert_close(y.float(), expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+@pytest.mark.parametrize("depth", [192, 256])
+def test_zero_cta_stream_short_reduction(depth, monkeypatch):
+    """Cross an empty expert with zero or one steady-state iteration."""
+    from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
+
+    monkeypatch.setattr(gemm, "get_num_sms", lambda: 1)
+    rows = torch.tensor([0, 11, 11, 268], device="cuda", dtype=torch.int32)
+    tiles = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int32)
+    data = torch.ones(268, depth, device="cuda", dtype=torch.bfloat16)
+    weights = torch.ones(3, 256, depth, device="cuda", dtype=torch.bfloat16)
+    weights[1].zero_()
+    weights[2].mul_(2)
+    ptr = torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64)
+    out = torch.empty(268, 256, device="cuda", dtype=torch.bfloat16)
+    gemm.grouped_bf16(data, out, rows, tiles, ptr, False, 256, 256, 3)
+    assert (out[:11] == depth).all()
+    assert (out[11:] == 2 * depth).all()
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+@pytest.mark.parametrize("groups", [32, 33])
+def test_zero_cta_bf16_expert_lookup(groups, monkeypatch):
+    """Exercise lane 31 and the larger-table fallback across empty experts."""
+    from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
+
+    monkeypatch.setattr(gemm, "get_num_sms", lambda: 1)
+    counts = torch.zeros(groups, device="cuda", dtype=torch.int32)
+    counts[1], counts[-2], counts[-1] = 7, 257, 1
+    zero = counts.new_zeros(1)
+    rows = torch.cat([zero, counts]).cumsum(0, dtype=torch.int32)
+    tiles = torch.cat([zero, (counts + 255) // 256]).cumsum(0, dtype=torch.int32)
+    x = torch.ones(265, 2048, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(265, 1024, device="cuda", dtype=x.dtype)
+    values = torch.arange(groups, device="cuda", dtype=torch.float32).bfloat16()
+    weights = values[:, None, None].expand(groups, 1024, 2048).contiguous()
+    ptr = torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64)
+    gemm.grouped_bf16(x, out, rows, tiles, ptr, False, 256, 256, 3)
+    expected = values.repeat_interleave(counts) * 2048
+    assert torch.equal(out, expected[:, None].expand_as(out))
+
+    # Reuse the same table with a different assignment of weights to experts.
+    ptr.copy_(ptr.flip(0))
+    gemm.grouped_bf16(x, out, rows, tiles, ptr, False, 256, 256, 3)
+    expected = values.flip(0).repeat_interleave(counts) * 2048
+    assert torch.equal(out, expected[:, None].expand_as(out))
 
 
 @pytest.mark.parametrize("bf16_scales", [False, True], ids=["ue8m0", "bf16"])
@@ -204,7 +257,11 @@ def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
     """The large forward tile uses 16 warps, with different geometry for small K."""
     from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm
 
+    from transformer_engine.pytorch._mega_moe_ppu.blockscale_fp8 import fc2_config
+
     monkeypatch.setattr(grouped_gemm, "get_num_sms", lambda: 39)
+    assert fc2_config(32768, 32, 2048, 512)[1:7] == (64, 128, 128, 32, 64, 2)
+    assert fc2_config(32767, 32, 2048, 512) is None
     assert grouped_gemm.fp8_config(65536, 32, 1024, 2048)[1:7] == (192, 256, 128, 48, 64, 4)
     assert grouped_gemm.fp8_config(65536, 32, 2048, 512)[1:7] == (64, 128, 128, 32, 32, 3)
 
@@ -226,10 +283,16 @@ def test_zero_cta_staged_expert_epilogues():
         table = torch.tensor([t.data_ptr() for t in w], device="cuda", dtype=torch.int64)
         out = gemm(x, w, rows, tiles, table, transpose=transpose)
         if n == 2048:
+            for expert, (begin, end) in enumerate(((0, 0), (0, 111), (111, 400), (400, 512))):
+                if begin != end:
+                    weight = w[expert] if transpose else w[expert].T
+                    torch.testing.assert_close(out[begin:end], x[begin:end] @ weight,
+                                               rtol=0.01, atol=1e-3)
             permutation = torch.randperm(512, device="cuda", dtype=torch.int32)
             wire = torch.zeros((512, 2 * n + 16), device="cuda", dtype=torch.uint8)
             fused_return.extension().scatter(
-                x, w[0], table, rows, tiles, wire, permutation, transpose, grouped_gemm.get_num_sms()
+                # One SM forces each CTA to prefetch across expert boundaries.
+                x, w[0], table, rows, tiles, wire, permutation, transpose, 1
             )
             assert not wire[:, :16].count_nonzero()
             assert torch.equal(wire[:, 16:].view(torch.bfloat16)[permutation.long()], out)
@@ -251,26 +314,39 @@ def test_zero_cta_fp8_expert_scatter(header_bytes):
     from transformer_engine.pytorch._mega_moe_ppu import fp8_scatter, grouped_gemm
 
     m, n, k = 2048, 2048, 512
-    counts = torch.tensor([0, m], device="cuda", dtype=torch.int32)
+    live = m - 77
+    counts = torch.tensor([0, live], device="cuda", dtype=torch.int32)
     x = torch.ones(m, k, device="cuda", dtype=torch.float8_e4m3fn)
-    w = torch.ones(2, n, k, device="cuda", dtype=x.dtype)
+    columns = torch.arange(n // 128, device="cuda", dtype=torch.float32)
+    panels = torch.arange(1, 5, device="cuda", dtype=torch.float32)
+    blocks = 1 + (columns[:, None] + panels).remainder(5)
+    w = blocks.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    w = torch.stack([torch.zeros_like(w), w]).to(x.dtype)
     scales = torch.arange(m, device="cuda", dtype=torch.float32).remainder(8).add_(1)
-    sa = scales.repeat(k // 128, 1).t()
-    sb = torch.ones(2, n // 128, k // 128, device="cuda")
-    sb[1].mul_(2)
+    sa = (panels[:, None] * scales).t()
+    sb = torch.stack([torch.ones_like(blocks), columns[:, None] + panels])
     wire = torch.full((m, 2 * n + header_bytes), 37, dtype=torch.uint8, device="cuda")
     inverse = torch.randperm(m, device="cuda", dtype=torch.int32)
-    cfg = grouped_gemm.fp8_config(m, 2, n, k)
-    cfg = (*cfg[:6], 2, grouped_gemm.get_smem_config(2, k, cfg[1], cfg[2]))
+    from transformer_engine.pytorch._mega_moe_ppu.blockscale_fp8 import fc2_config
+    cfg = fc2_config(m, 2, n, k)
     launch = fp8_scatter.kernel(n, k, 2, cfg, dense_payload=header_bytes == 0)
     launch(x, sa, w, sb, wire, inverse, counts, m, cfg[0], torch.cuda.current_stream())
     assert (wire[:, :header_bytes] == 37).all()
-    result = wire[:, header_bytes:].view(torch.bfloat16)[inverse.long()]
-    assert torch.equal(result, (scales * (2 * k)).bfloat16()[:, None].expand_as(result))
+    assert (wire[inverse[live:].long()] == 37).all()
+    result = wire[:, header_bytes:].view(torch.bfloat16)[inverse[:live].long()]
+    expected = (blocks * sb[1] * panels).sum(1).repeat_interleave(128) * 128
+    assert torch.equal(result, (scales[:live, None] * expected).bfloat16())
+    if header_bytes == 0:
+        rows = torch.tensor([0, 0, live], device="cuda", dtype=torch.int32)
+        dense = torch.zeros(m, n, device="cuda", dtype=torch.bfloat16)
+        grouped_gemm.grouped_fp8(x, sa, w, sb, dense, rows, cfg)
+        assert torch.equal(dense[:live], result)
+        assert not dense[live:].count_nonzero()
 
 
 @pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
-def test_zero_cta_segmented_weight_gradient():
+@pytest.mark.parametrize("capacity", [256, 448])
+def test_zero_cta_segmented_weight_gradient(capacity):
     """Accumulate partial expert tiles once across two chunks, keeping empty experts intact."""
     from transformer_engine.pytorch._mega_moe_ppu import segmented_wgrad
 
@@ -281,9 +357,11 @@ def test_zero_cta_segmented_weight_gradient():
     fc2 = torch.rand(3, 2048, 512, device="cuda")
     ref1, ref2 = fc1.clone(), fc2.clone()
     chunks = []
-    for offsets in ([0, 0, 127, 256], [0, 0, 63, 256]):
+    # Include 321 and 385 rows to exercise the steady loop and a one-row tail.
+    for offsets in ([0, 0, 127, capacity], [0, 0, 63, capacity]):
         dz, x, dy, h = [
-            torch.randn(256, n, device="cuda").mul_(0.125).bfloat16() for n in (1024, 2048, 2048, 512)
+            torch.randn(capacity, n, device="cuda").mul_(0.125).bfloat16()
+            for n in (1024, 2048, 2048, 512)
         ]
         chunks.append((dz, x, dy, h, torch.tensor(offsets, device="cuda", dtype=torch.int32)))
         for expert, (lo, hi) in enumerate(zip(offsets, offsets[1:])):

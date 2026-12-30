@@ -3,6 +3,10 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include "fp8_quantize.cuh"
+#if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 150)
+#include <cute/tensor.hpp>
+#include <cute/arch/copy_ppu0015_aiu.hpp>
+#endif
 
 namespace {
 using BF = at::BFloat16;
@@ -533,30 +537,17 @@ __global__ void pack_panel_scales_ue8m0(const float* scales, uint8_t* exponent, 
     if (i < count) exponent[i] = __float_as_uint(scales[i]) >> 23;
 }
 
-// Same linear 2D AIU load as DeepGEMM's PPU1.5 copy atom. The source
-// is local device memory and a CTA only takes this path for a complete tile.
+// Only complete local tiles use the Actlize linear AIU copy.
 template<int Bytes>
 __device__ __forceinline__ void wgrad_issue_tile(
     uint8_t* destination, const uint8_t* source, int height, int row, int col, int features) {
 #if defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 150)
     if (threadIdx.x == 0) {
-        const int64_t row_stride = int64_t(features) * Bytes;
-        const int64_t tensor_stride = row_stride * height;
-        if constexpr (Bytes == 1) {
-            asm volatile(
-                "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b8"
-                "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;"
-                :: "r"(destination), "l"(source), "r"(features), "r"(height),
-                "r"(1), "r"(block), "r"(block), "r"(1), "l"(row_stride), "l"(tensor_stride),
-                "r"(col), "r"(row), "r"(0), "r"(0) : "memory");
-        } else {
-            asm volatile(
-                "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16"
-                "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;"
-                :: "r"(destination), "l"(source), "r"(features), "r"(height),
-                "r"(1), "r"(block), "r"(block), "r"(1), "l"(row_stride), "l"(tensor_stride),
-                "r"(col), "r"(row), "r"(0), "r"(1) : "memory");
-        }
+        cute::AiuDesc desc{source, height, features};
+        desc.stride_w = features;
+        using Load = cute::PPU0015_AIU_LOAD_IMPL<cute::Int<block * block * Bytes * 8>,
+                                                Bytes * 8, block, block, false>;
+        Load{}(destination, source, desc, col, row, 0);
     }
     asm volatile("ppu.cp.async.commit_group;" ::: "memory");
 #else

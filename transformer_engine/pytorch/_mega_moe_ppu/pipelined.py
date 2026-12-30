@@ -70,10 +70,6 @@ def gemm(x, w, rows, tiles, pointers, transpose=False):
     from .occupancy import gemm_config
 
     config = gemm_config(n, k, transpose, os.environ.get("MEGA_MOE_GEMM_PRESET", "default"))
-    if (n, k, transpose) == (1024, 2048, False) and os.environ.get(
-        "MEGA_MOE_FC1_CONTINUOUS"
-    ) == "1":
-        config["cont"] = True
     with torch.cuda.device(x.device):
         torch.cuda.current_blas_handle()
         grouped_bf16(x, out, rows, tiles, pointers, transpose, **config)
