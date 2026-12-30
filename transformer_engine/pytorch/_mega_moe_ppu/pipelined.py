@@ -1,7 +1,6 @@
 """Stream ownership, cached expert pointers and grouped expert GEMMs."""
 
 from functools import lru_cache
-import os
 
 import torch
 import torch.distributed as dist
@@ -23,12 +22,9 @@ def enqueue(output, input, group, stream, ready=None):
 
 
 def expert_wgrad(dy, x, rows, out, pointers, accumulate):
-    from .grouped_gemm import grouped_wgrad
-    from .occupancy import wgrad_config
+    from .grouped_gemm import grouped_wgrad, wgrad_config
 
-    config = wgrad_config(
-        dy.shape[1], x.shape[1], os.environ.get("MEGA_MOE_WGRAD_PRESET", "default")
-    )
+    config = wgrad_config(dy.shape[1], x.shape[1])
     with torch.cuda.device(x.device):
         torch.cuda.current_blas_handle()
         grouped_wgrad(dy, x, out, rows, pointers, accumulate, **config)
@@ -54,22 +50,13 @@ def pointers(values, cache=False):
     )
 
 
-def poison_tail(x, rows):
-    if os.environ.get("MEGA_MOE_POISON_FIXED_TAIL") == "1":
-        x.masked_fill_(
-            (torch.arange(x.shape[0], device=x.device) >= rows[-1])[:, None], float("nan")
-        )
-    return x
-
-
 def gemm(x, w, rows, tiles, pointers, transpose=False):
-    from .grouped_gemm import grouped_bf16
+    from .grouped_gemm import gemm_config, grouped_bf16
 
     n, k = (w.shape[2], w.shape[1]) if transpose else w.shape[1:]
     out = torch.empty((x.shape[0], n), device=x.device, dtype=x.dtype)
-    from .occupancy import gemm_config
 
-    config = gemm_config(n, k, transpose, os.environ.get("MEGA_MOE_GEMM_PRESET", "default"))
+    config = gemm_config(n, k)
     with torch.cuda.device(x.device):
         torch.cuda.current_blas_handle()
         grouped_bf16(x, out, rows, tiles, pointers, transpose, **config)

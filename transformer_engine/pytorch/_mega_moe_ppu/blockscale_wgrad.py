@@ -1,4 +1,4 @@
-"""Native PPU FP8 batched GEMM reused from the PR128 training experiments."""
+"""Actlize grouped FP8 weight gradients with FP32 accumulation."""
 from functools import lru_cache
 
 
@@ -78,36 +78,7 @@ extern "C" void launch(void* a,void* sa,void* b,void* sb,void* tables,void* offs
 '''
 
 
-def _persistent_wgrad_source(source, resident_ctas):
-    kernel = "__global__ __launch_bounds__(kThreads,1) void grouped_fp8_train"
-    index = """ extern __shared__ __align__(128) char smem[];
- int e=blockIdx.z,mi=blockIdx.x,ni=blockIdx.y,t=threadIdx.x;"""
-    source = source.replace(kernel, "__device__ __forceinline__ void train_tile", 1)
-    source = source.replace("int m,int n){\n" + index,
-                            "int m,int n,int e,int mi,int ni,char* smem){\n int t=threadIdx.x;", 1)
-    marker = 'extern "C" void launch('
-    launch = r"""
-__global__ __launch_bounds__(kThreads,1) void grouped_fp8_train(
- const FP8* a,const float* sa,const FP8* b,const float* sb,const int64_t* tables,const int* offsets,
- int m,int n,int experts){
- extern __shared__ __align__(128) char smem[];
- const int m_tiles=(m+BM-1)/BM,n_tiles=(n+BN-1)/BN;
- const int expert_tiles=m_tiles*n_tiles;
- for(int tile=blockIdx.x;tile<experts*expert_tiles;tile+=gridDim.x){
-  const int e=tile/expert_tiles, within=tile%expert_tiles;
-  train_tile(a,sa,b,sb,tables,offsets,m,n,e,within%m_tiles,within/m_tiles,smem);
-  __syncthreads();
- }
-}
-"""
-    source = source.replace(marker, launch + marker, 1)
-    source = source.replace("dim3((m+BM-1)/BM,(n+BN-1)/BN,e)", str(resident_ctas), 1)
-    source = source.replace("m,n);return_code", "m,n,e);return_code", 1)
-    return source
-
-
-
-def _compact_scale_mainloop(header, bf16_scales=False, merge_scale_runs=False):
+def _compact_scale_mainloop(header, bf16_scales=False):
     """Stage compact scale products for the native FP32 promotion."""
     scale_type = "uint16_t" if bf16_scales else "uint8_t"
     # Compact scales use the two dedicated load warps. The per-row Actlize
@@ -186,43 +157,17 @@ def _compact_scale_mainloop(header, bf16_scales=False, merge_scale_runs=False):
         if header.count(old) != 1:
             raise RuntimeError("Unexpected native scale promotion")
         header = header.replace(old, new)
-    if merge_scale_runs:
-        old = "    auto preprocess_scale = [&]() {"
-        if header.count(old) != 1:
-            raise RuntimeError("Unexpected native promotion setup")
-        header = header.replace(old, """      int scale_index = 0;
-      bool reset = true;
-    auto preprocess_scale = [&]() {""", 1)
-        old = "      clear(accumulation());"
-        if header.count(old) != 1:
-            raise RuntimeError("Unexpected native accumulator clear")
-        header = header.replace(old, "        if (reset) clear(accumulation());", 1)
-        old = "          accumulation.scale_with_scalar(tCrSFB, 1.f);"
-        if header.count(old) != 1:
-            raise RuntimeError("Unexpected compact scale promotion")
-        header = header.replace(old, """          const bool same_next = tile_count <= 64 && scale_index + 1 < tile_count
-              && combined[scale_index] == combined[scale_index + 1]
-              && combined[tile_count + scale_index] == combined[tile_count + scale_index + 1];
-          reset = !same_next;
-          if (reset) accumulation.scale_with_scalar(tCrSFB, 1.f);
-          ++scale_index;""", 1)
     return header
 
 
 @lru_cache(None)
-def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows=1, factor_b_scale=False, ue8m0=False, prefetch_main_grad=False, merge_scale_runs=False, bf16_scales=False, resident_ctas=0):
+def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows=1, ue8m0=False, prefetch_main_grad=False, bf16_scales=False):
     # The pinned mainloop stages SFA using float-sized AIU copies. For
     # compact scales, fuse the product and stage only the decoded SFB panel.
-    if resident_ctas and (resident_ctas < 1 or not (ue8m0 or bf16_scales)):
-        raise ValueError("Persistent gradient blocks require preloaded compact scale products")
-    if merge_scale_runs and not (ue8m0 or bf16_scales):
-        raise ValueError("Merging scale runs requires preloaded compact products")
     if ue8m0 and bf16_scales:
         raise ValueError("Select only one compact scale format")
     if (ue8m0 or bf16_scales) and (a_scale_rows != 128 or (bm, bn) != (128, 256)):
         raise ValueError("Compact wgrad scales require the 128 by 256 tile")
-    if factor_b_scale and a_scale_rows != 1:
-        raise ValueError('Factoring the input scale requires per-row dZ scales')
     if a_scale_rows not in (1, 128) or bm % a_scale_rows:
         raise ValueError("Invalid FP8 gradient scale granularity")
     if min(bm,bn,wm,wn)<=0 or bm%wm or bn%wn:raise ValueError("Invalid native FP8 tile geometry")
@@ -235,8 +180,6 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
     from .grouped_gemm import actlize
     compiler=Path('/usr/local/PPU_SDK/bin/hgcc')
     source='#define USE_HGGC\n#define USE_CLANG\n#define USE_ACWRAPPER\n'+SOURCE
-    if resident_ctas:
-        source = _persistent_wgrad_source(source, resident_ctas)
     if a_scale_rows == 128:
         source = source.replace("ScaleShape=Shape<_1,", "ScaleShape=Shape<_128,")
         source = source.replace("begin)*m,Scale::tile_atom_to_shape_SFA(",
@@ -264,15 +207,6 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
                  '-ppu-cg-to-kp1=true', '-ppu-blksync-nb-schedule-boundary=true',
                  '-ppu-adjust-tsm-valu-war=13', '-ppu-reassign-subregs=true',
                  '-ppu-pref-fma-reuse=true', '-ppu-pref-mma-reuse=true']
-    if factor_b_scale:
-        marker = "   const float4 prior=*dst;"
-        assert source.count(marker) == 1
-        source = source.replace(marker, marker + """
-   const int k_tiles = k / 128;
-   const float input_scale = sb[int64_t(begin) * (n / 128) + (col / 128) * k_tiles];""")
-        for channel in "xyzw":
-            source = source.replace(f"prior.{channel}+value.{channel}",
-                                    f"prior.{channel}+value.{channel}*input_scale")
     digest=hashlib.sha256(source.encode())
     scale_headers = {}
     if a_scale_rows == 128 and bm == 128 and bn > 128:
@@ -319,35 +253,8 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
         scale_headers[mainloop] = header
         for header in scale_headers.values():
             digest.update(header.encode())
-    if factor_b_scale:
-        relative = Path("cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp")
-        header = (actlize() / relative).read_text()
-        replacements = {
-            "          copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_scale_idx), tSFBsSFB(_,_,_,k_scale_pipe_write));": "",
-            "      copy(tCsSFB(_,_,_,make_coord(_0{}, _0{})), tCrSFB);": "",
-            "      copy(tCsSFB(_,_,_,make_coord(k_idx, k_pipe_read)), tCrSFB);": "",
-            "      if constexpr (ScaleMsPerTile  > 1 && ScaleNsPerTile == 1) {\n        ElementScale scale_b":
-                "        if constexpr (false) {\n          ElementScale scale_b",
-            "        accumulation.scale(tCrSFA, tCrSFB);": "          accumulation.scale(tCrSFA);",
-        }
-        for original, replacement in replacements.items():
-            if header.count(original) != 1:
-                raise RuntimeError(f"Unexpected SDK input-scale load site: {original}")
-            header = header.replace(original, replacement)
-        scale_headers[relative] = header
-        digest.update(header.encode())
     if ue8m0 or bf16_scales:
-        scale_headers[mainloop] = _compact_scale_mainloop(
-            scale_headers[mainloop], bf16_scales, merge_scale_runs,
-        )
-        if resident_ctas:
-            header = scale_headers[mainloop]
-            header = header.replace("return cute::make_tuple(gA, gB, gSFA, gSFB);",
-                                    "return cute::make_tuple(gA, gB, gSFA, gSFB, m_coord, n_coord);", 1)
-            header = header.replace("int64_t(blockIdx.x)", "int64_t(get<4>(load_inputs))", 1)
-            header = header.replace("int(blockIdx.y) * ScaleNsPerTile + column_panel",
-                                    "int(get<5>(load_inputs)) * ScaleNsPerTile + column_panel", 1)
-            scale_headers[mainloop] = header
+        scale_headers[mainloop] = _compact_scale_mainloop(scale_headers[mainloop], bf16_scales)
         digest.update(scale_headers[mainloop].encode())
     if vendor_schedule:
         digest.update(' '.join(llvm).encode())

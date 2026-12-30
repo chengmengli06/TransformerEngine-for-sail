@@ -29,8 +29,7 @@ __device__ __forceinline__ float round_token_scale(float scale, int format) {
 }
 
 __device__ __forceinline__ float decode_wire_scale(
-    const uint8_t* source, int width, int panel, const float* shared_scales, int format) {
-    if (shared_scales) return shared_scales[panel];
+    const uint8_t* source, int width, int panel, int format) {
     const auto* scales = source + width;
     if (format == 1) return __uint_as_float(unsigned(scales[panel]) << 23);
     if (format == 2) return __uint_as_float(unsigned(reinterpret_cast<const uint16_t*>(scales)[panel]) << 16);
@@ -108,7 +107,7 @@ __device__ __forceinline__ uint2 decode_four(uint32_t data, float scale) {
 template<int Lanes, bool StoreFP8 = true>
 __device__ __forceinline__ void decode_packed_wire_row(
     const uint8_t* source, at::BFloat16* dest, uint8_t* q, float* scales, int stride,
-    int width, int lane, const float* shared_scales, int format) {
+    int width, int lane, int format) {
     static_assert(Lanes == 8 || Lanes == 16);
     using Packed = std::conditional_t<Lanes == 8, uint4, uint2>;
     constexpr int values = 128 / Lanes;
@@ -117,7 +116,7 @@ __device__ __forceinline__ void decode_packed_wire_row(
         const int column = panel * 128 + panel_lane * values;
         const auto data = *reinterpret_cast<const Packed*>(source + column);
         if constexpr (StoreFP8) *reinterpret_cast<Packed*>(q + column) = data;
-        const float scale = decode_wire_scale(source, width, panel, shared_scales, format);
+        const float scale = decode_wire_scale(source, width, panel, format);
         const auto* words = reinterpret_cast<const uint32_t*>(&data);
         #pragma unroll
         for (int group = 0; group < values / 8; ++group) {
@@ -132,7 +131,7 @@ __device__ __forceinline__ void decode_packed_wire_row(
 }
 
 __device__ __forceinline__ void copy_wire_row(
-    const uint8_t* source, uint8_t* q, float* scales, int stride, int width, int lane, const float* shared_scales = nullptr, int format = 0) {
+    const uint8_t* source, uint8_t* q, float* scales, int stride, int width, int lane, int format = 0) {
     if (reinterpret_cast<uintptr_t>(source) % alignof(uint4) == 0) {
         for (int c = lane * 16; c < width; c += 32 * 16)
             *reinterpret_cast<uint4*>(q + c) = *reinterpret_cast<const uint4*>(source + c);
@@ -142,18 +141,18 @@ __device__ __forceinline__ void copy_wire_row(
     }
     if (scales) {
         for (int tile = lane; tile < width / 128; tile += 32)
-            scales[int64_t(tile) * stride] = decode_wire_scale(source, width, tile, shared_scales, format);
+            scales[int64_t(tile) * stride] = decode_wire_scale(source, width, tile, format);
     }
 }
 
 template<bool StoreFP8 = true>
 __device__ __forceinline__ void decode_wire_tile(
     const uint8_t* source, at::BFloat16* dest, uint8_t* q, float* scale_out,
-    int width, int tile, int lane, const float* shared_scales = nullptr, int format = 0) {
+    int width, int tile, int lane, int format = 0) {
     const int c = tile * 128 + lane * 4;
     const uint32_t data = *reinterpret_cast<const uint32_t*>(source + c);
     if constexpr (StoreFP8) *reinterpret_cast<uint32_t*>(q + c) = data;
-    const float scale = decode_wire_scale(source, width, tile, shared_scales, format);
+    const float scale = decode_wire_scale(source, width, tile, format);
     const float2 a = decode_pair(uint16_t(data)), b = decode_pair(uint16_t(data >> 16));
     alignas(8) at::BFloat16 values[4] = {at::BFloat16(a.x * scale), at::BFloat16(a.y * scale),
                                         at::BFloat16(b.x * scale), at::BFloat16(b.y * scale)};
@@ -164,9 +163,9 @@ __device__ __forceinline__ void decode_wire_tile(
 }
 // Quantize once per token and 128-feature panel, then fan out the packed
 // words and the scale to every live destination.
-template<int Lanes, bool PanelScale = false, bool OmitScales = false, bool PowerOfTwoScale = false>
+template<int Lanes>
 __global__ void encode_and_scatter_wire(const at::BFloat16* input, const int* offsets, uint8_t* output,
-    int tokens, int hidden, int topk, int lower, int upper, const float* panel_scales, int format) {
+    int tokens, int hidden, int topk, int lower, int upper, int format) {
     constexpr int block = 128, elements = block / Lanes, groups = 128 / Lanes;
     using Packed = std::conditional_t<elements == 16, uint4,
         std::conditional_t<elements == 8, uint2, uint32_t>>;
@@ -193,22 +192,14 @@ __global__ void encode_and_scatter_wire(const at::BFloat16* input, const int* of
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             values[i + j] = float(values_bf16[j]);
-            if constexpr (!PanelScale) peak = fmaxf(peak, fabsf(values[i + j]));
+            peak = fmaxf(peak, fabsf(values[i + j]));
         }
     }
-    float scale;
-    if constexpr (PanelScale) {
-        scale = panel_scales[panel];
-    } else {
-        #pragma unroll
-        for (int shift = Lanes / 2; shift > 0; shift /= 2)
-            peak = fmaxf(peak, __shfl_xor_sync(participants, peak, shift, Lanes));
-        scale = round_token_scale(__fdiv_rn(peak, 448.f), format);
-    }
-    static_assert(!PowerOfTwoScale || PanelScale);
-    const float inverse = PowerOfTwoScale
-        ? __uint_as_float((254u - (__float_as_uint(scale) >> 23)) << 23)
-        : __fdiv_rn(1.f, scale);
+    #pragma unroll
+    for (int shift = Lanes / 2; shift > 0; shift /= 2)
+        peak = fmaxf(peak, __shfl_xor_sync(participants, peak, shift, Lanes));
+    const float scale = round_token_scale(__fdiv_rn(peak, 448.f), format);
+    const float inverse = __fdiv_rn(1.f, scale);
     Packed packed;
     auto* bytes = reinterpret_cast<uint8_t*>(&packed);
     #pragma unroll
@@ -219,14 +210,12 @@ __global__ void encode_and_scatter_wire(const at::BFloat16* input, const int* of
         const int target = __shfl_sync(participants, offset, __ffs(destinations) - 1, Lanes);
         uint8_t* row = output + int64_t(target) * sizeof(at::BFloat16);
         *reinterpret_cast<Packed*>(row + column) = packed;
-        if constexpr (!OmitScales) {
-            if (lane == 0) {
-                auto* scales = row + hidden;
-                const unsigned bits = __float_as_uint(scale);
-                if (format == 1) scales[panel] = uint8_t(bits >> 23);
-                else if (format == 2) reinterpret_cast<uint16_t*>(scales)[panel] = uint16_t(bits >> 16);
-                else reinterpret_cast<float*>(scales)[panel] = scale;
-            }
+        if (lane == 0) {
+            auto* scales = row + hidden;
+            const unsigned bits = __float_as_uint(scale);
+            if (format == 1) scales[panel] = uint8_t(bits >> 23);
+            else if (format == 2) reinterpret_cast<uint16_t*>(scales)[panel] = uint16_t(bits >> 16);
+            else reinterpret_cast<float*>(scales)[panel] = scale;
         }
         destinations &= destinations - 1;
     }

@@ -59,10 +59,6 @@ def setup_pytorch_extension(
 
     # Header files
     include_dirs = get_cuda_include_dirs()
-    # The PyTorch bindings include nccl.h even when NCCL EP is disabled.
-    pccl_wrapper = Path(os.getenv("PCCL_HOME", "/usr/local/pccl")) / "nccl_wrapper" / "include"
-    if (pccl_wrapper / "nccl.h").is_file():
-        include_dirs.append(pccl_wrapper)
     include_dirs.extend(
         [
             common_header_files,

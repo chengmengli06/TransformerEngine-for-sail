@@ -9,7 +9,7 @@ import torch
 def kernel(n, k, experts, config, dense_payload=False):
     from . import grouped_gemm as compiler
 
-    _, bm, bn, bk, wm, wn, stages, smem = config
+    _, bm, bn, _, wm, wn, stages = config
     header_bytes = 0 if dense_payload else 16
     source = f"""
 #include <zero_cta_fp8.cuh>
@@ -34,8 +34,8 @@ extern "C" void launch(void* a,void* sa,void* b,void* sb,void* wire,void* invers
 
 
 def return_wire(activations, weight, rows, mapping, probability, inverse=None, output=None, prepare_header=True,
-                expanded_output=False, reserve_sms=0, dense_payload=False, grid=None, config=None):
-    from .grouped_gemm import get_num_sms, ceil_div, column_scales, fp8_config
+                reserve_sms=0, dense_payload=False):
+    from .grouped_gemm import column_scales, fp8_config
     from .blockscale_fp8 import fc2_config
     from .fused_return import extension
 
@@ -48,9 +48,9 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
         raise ValueError("Headerless scatter requires a prepared inverse and output")
     row_bytes = n * 2 + (0 if dense_payload else 16)
     if not prepare_header:
-        expected_rows = output.size(0) if expanded_output and output is not None else mapping.numel()
+        expected_rows = mapping.numel()
         if (inverse is None or output is None or output.shape != (expected_rows, row_bytes)
-                or expected_rows < mapping.numel() or output.dtype != torch.uint8 or output.device != mapping.device or not output.is_contiguous()
+                or output.dtype != torch.uint8 or output.device != mapping.device or not output.is_contiguous()
                 or inverse.shape != mapping.shape or inverse.dtype != torch.int32
                 or inverse.device != mapping.device or not inverse.is_contiguous()):
             raise ValueError("A prepared FP8 return requires its inverse and registered output")
@@ -61,19 +61,12 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
     else:
         wire = layout.prepare_cached(mapping, probability, output)
     if m:
-        if config is None:
-            config = fc2_config(m, experts, n, k)
-            if config is None:
-                config = fp8_config(m, experts, n, k)
+        config = fc2_config(m, experts, n, k) or fp8_config(m, experts, n, k)
         sms = config[0]
-        if grid is not None:
-            if not 0 < grid <= 4 * get_num_sms():
-                raise ValueError("FP8 scatter launch count is outside the supported tuning range")
-            sms = grid
         if not 0 <= reserve_sms < sms:
             raise ValueError(f"Invalid FP8 scatter SM reservation of {reserve_sms} for {sms} SMs")
         sms -= reserve_sms
-        launch = kernel(n, k, experts, (*config[:-1], tuple(config[-1])), dense_payload)
+        launch = kernel(n, k, experts, config, dense_payload)
         launch(a, column_scales(sa), b, sb, wire, inverse, rows.diff(), m, sms,
                torch.cuda.current_stream(a.device))
     return wire, inverse

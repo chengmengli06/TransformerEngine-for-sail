@@ -5,20 +5,9 @@ import os
 import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
-from .zero_cta_route import (CONTIGUOUS_PACKET_ALIGNMENT, extension, pack, pack_compact,
-                            unpack, unpack_compact)
+from .zero_cta_route import CONTIGUOUS_PACKET_ALIGNMENT, extension, pack_compact, unpack_compact
 from . import blockscale_fp8
-from .pipelined import comm_stream, enqueue, expert_wgrad, gemm, pointers, poison_tail
-
-def _grouped_return_counts(live_counts):
-    # The header stores token totals, followed by a row of route counts per chunk.
-    # The pull transport needs token counts for each chunk when returning grouped dX.
-    token_counts = live_counts.clone()
-    chunks = token_counts.shape[0] - 1
-    for chunk in range(chunks):
-        token_counts[chunk + 1].copy_((token_counts[0] + chunks - 1 - chunk) // chunks)
-    return token_counts
-
+from .pipelined import comm_stream, enqueue, expert_wgrad, gemm, pointers
 
 def _wire_scale_bytes():
     scale_format = os.environ.get("MEGA_MOE_FP8_TOKEN_SCALE_FORMAT", "fp32")
@@ -29,13 +18,11 @@ def _wire_scale_bytes():
 
 
 def enqueue_compact_dy(dy, send_offsets, workspace, chunks, main, comm, coalesced=False,
-                       cast=(), live_counts=None, fp8_wire=False, panel_scale=None, omit_scales=False):
+                       cast=(), live_counts=None, fp8_wire=False):
     lanes = int(os.environ.get("MEGA_MOE_FP8_FUSED_DY_LANES", "0")) if fp8_wire else 0
-    if omit_scales and (not lanes or panel_scale is None):
-        raise ValueError("Compact dY wire requires the fused shared-scale quantizer")
     row_bytes = dy.size(1) * 2
     if fp8_wire:
-        row_bytes = dy.size(1) + (0 if omit_scales else dy.size(1) // 128 * _wire_scale_bytes())
+        row_bytes = dy.size(1) + (dy.size(1) // 128 * _wire_scale_bytes())
 
     def exchange(chunk):
         annotation = torch.profiler.record_function("MoE dY exchange") if torch.autograd._profiler_enabled() else nullcontext()
@@ -47,7 +34,7 @@ def enqueue_compact_dy(dy, send_offsets, workspace, chunks, main, comm, coalesce
     main.wait_event(workspace.reusable)
     if fp8_wire:
         if not lanes:
-            dy = blockscale_fp8.extension().encode_wire(dy, panel_scale)
+            dy = blockscale_fp8.extension().encode_wire(dy)
         if cast:
             if os.environ.get("MEGA_MOE_FP8_ROUTER_VECTOR_CAST") == "1":
                 blockscale_fp8.extension().router_cast_fp32(*cast)
@@ -58,8 +45,7 @@ def enqueue_compact_dy(dy, send_offsets, workspace, chunks, main, comm, coalesce
     def pack_dy(chunk=-1, cast=()):
         if lanes:
             blockscale_fp8.extension().encode_wire_into_packets(
-                dy, send_offsets, workspace.outgoing, lanes, chunk, panel_scale, omit_scales,
-                power_of_two=panel_scale is not None and blockscale_fp8.ue8m0_weight_gradient_enabled(),
+                dy, send_offsets, workspace.outgoing, lanes, chunk,
             )
         else:
             extension().pack_compact_dy(dy, send_offsets, workspace.outgoing, *cast, chunk=chunk)
@@ -109,18 +95,6 @@ class SharedOverlapSchedule:
         self.delayed_shared_wgrad = None
         self.deferred_input = None
         self.router_projection_stage = None
-        self.panel_scale_group = None
-        self.dy_panel_scale = None
-        self.x_panel_scale = None
-
-    def start_forward_scale(self, x, group, main):
-        producer = _forward_scale_stream(x.device)
-        producer.wait_stream(main)
-        with torch.cuda.stream(producer), torch.no_grad():
-            scale = blockscale_fp8.shared_panel_scale(x, group)
-            ready = producer.record_event()
-        x.record_stream(producer)
-        self.x_panel_scale = (scale, ready)
 
     def launch_shared_and_aux(self):
         launch = self.on_first_dispatch
@@ -129,7 +103,7 @@ class SharedOverlapSchedule:
             launch()
 
     def start_backward_dispatch(self, gradient):
-        workspace, send_offsets, chunks, hidden, coalesced, live_counts, fp8_wire, omit_scales = self.dispatch_workspace
+        workspace, send_offsets, chunks, hidden, coalesced, live_counts, fp8_wire = self.dispatch_workspace
         dy = gradient.reshape(-1, hidden).contiguous()
         main = torch.cuda.current_stream(dy.device)
         cast = ()
@@ -142,11 +116,6 @@ class SharedOverlapSchedule:
         if placement not in (None, "pack", "all"):
             raise ValueError("Invalid dY producer stream placement")
         producer = _dy_producer_stream(dy.device) if placement else main
-        if placement != "all":
-            self.dy_panel_scale = (
-                blockscale_fp8.shared_panel_scale(dy, self.panel_scale_group)
-                if self.panel_scale_group is not None else None
-            )
         if placement:
             # Batched copies wait for producer readiness. The gradient
             # returned to autograd remains ready on the original stream.
@@ -154,19 +123,12 @@ class SharedOverlapSchedule:
             dy.record_stream(producer)
             send_offsets.record_stream(producer)
         with torch.cuda.stream(producer):
-            if placement == "all":
-                self.dy_panel_scale = (
-                    blockscale_fp8.shared_panel_scale(dy, self.panel_scale_group)
-                    if self.panel_scale_group is not None else None
-                )
-            elif placement and self.dy_panel_scale is not None:
-                self.dy_panel_scale.record_stream(producer)
             cast_during_copy = (
                 bool(cast) and fp8_wire and os.environ.get("MEGA_MOE_FP8_ROUTER_CAST_WITH_COPY") == "1"
             )
             self.events = enqueue_compact_dy(
                 dy, send_offsets, workspace, chunks, producer, comm_stream(dy.device), coalesced,
-                () if cast_during_copy else cast, live_counts, fp8_wire, self.dy_panel_scale, omit_scales,
+                () if cast_during_copy else cast, live_counts, fp8_wire,
             )
             if cast_during_copy:
                 self.router_projection.cast_during_copy(cast, producer)
@@ -317,8 +279,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
             raise ValueError("Coalesced backward requires two all-Zero-CTA forward chunks and a validated inverse")
         if compact_dy and not zero_cta:
             raise ValueError("Compact dY requires the registered Zero-CTA workspace")
-        workspace = None
-        dy_workspace = None
         return_workspace = None
         stride = x.shape[1] * 2 + 16
         dy_source_offsets = []
@@ -365,21 +325,22 @@ class DirectPipelinedExperts(torch.autograd.Function):
             raise ValueError("Host live-slot dispatch requires eager execution and exclusive transport")
         if (live_dispatch or host_live) and not zero_cta:
             raise ValueError("Live dispatch requires a registered PCCL workspace")
-        if zero_cta and not token_capacity:
-            raise ValueError("Zero-CTA PCCL requires compact forward dispatch")
         fp8_wire = fp8 and os.environ.get("MEGA_MOE_FP8_WIRE") == "1"
         fp8_wire_dy = fp8_wire and os.environ.get("MEGA_MOE_FP8_WIRE_DY", "1") == "1"
         compressed_wgrad = fp8 and os.environ.get("MEGA_MOE_FP8_WGRAD_COMPRESSED_INPUTS") == "1"
         if compressed_wgrad and (
-            not fp8_wire or wgrad_precision != "fp8" or os.environ.get("MEGA_MOE_FP8_EARLY_WGRAD") == "1"
+            not fp8_wire or wgrad_precision != "fp8"
             or (not fp8_wire_dy and os.environ.get("MEGA_MOE_FP8_TOKEN_WGRAD_PREPACK") != "x")
         ):
             raise ValueError("Compressed wgrad inputs require FP8 X wire and serial packing with FP8 dY or cached X")
         fp8_unpack = fp8_wire or (fp8 and os.environ.get("MEGA_MOE_FP8_FUSE_UNPACK") == "1")
         if fp8_wire and not (planned_live and compact_dy and live_dy and early_ready):
             raise ValueError("FP8 wire requires planned live dispatch and live compact dY")
-        x_panel_scale = None
-        if fp8 and os.environ.get("MEGA_MOE_FP8_SHARED_PANEL_SCALES") == "1":
+        if fp8 and any(os.environ.get(option) == "1" for option in (
+            "MEGA_MOE_FP8_SHARED_PANEL_SCALES", "MEGA_MOE_FP8_COMPACT_WIRE",
+            "MEGA_MOE_FP8_COMMON_PROJECTION_UE8M0", "MEGA_MOE_FP8_COMMON_PROJECTION_BF16_SCALES",
+            "MEGA_MOE_FP8_WGRAD_UE8M0", "MEGA_MOE_FP8_WGRAD_BF16_SCALES",
+        )):
             raise ValueError("Routed FP8 activations require independent scales for every token")
         if fp8 and _wire_scale_bytes() != 4 and not (
             fp8_wire and os.environ.get("MEGA_MOE_FP8_FUSED_X_WIRE") == "1"
@@ -389,185 +350,141 @@ class DirectPipelinedExperts(torch.autograd.Function):
         fused_x = fp8_wire and os.environ.get("MEGA_MOE_FP8_FUSED_X_WIRE") == "1"
         if fused_x and not native_counts:
             raise ValueError("Fused FP8 forward dispatch requires native count readback")
-        dispatch_x = blockscale_fp8.extension().encode_wire(x, x_panel_scale) if fp8_wire and not fused_x else x
-        omit_wire_scales = fp8 and os.environ.get("MEGA_MOE_FP8_COMPACT_WIRE") == "1"
-        if omit_wire_scales and not (x_panel_scale is not None and fused_x and fp8_wire_dy and live_dy):
-            raise ValueError("Compact wire requires fused X and live FP8 dY with shared scales")
+        dispatch_x = blockscale_fp8.extension().encode_wire(x) if fp8_wire and not fused_x else x
         dispatch_width = dispatch_x.size(1)
-        broadcast_scales = (
-            omit_wire_scales and compressed_wgrad and fp8_unpack
-            and w1[0].shape == (1024, 2048) and w2[0].shape == (2048, 512)
-            and os.environ.get("MEGA_MOE_FP8_BROADCAST_RECEIVE_SCALES") == "1"
-        )
         if fused_x:
-            dispatch_width = (x.size(1) + (0 if omit_wire_scales else x.size(1) // 128 * _wire_scale_bytes())) // 2
-        if token_capacity:
-            if token_capacity < 0 or chunks not in (1, 2) or capacity % chunks or not fused_return:
-                raise ValueError("Compact token dispatch requires one or two equal chunks and fused return")
-            if zero_cta:
-                from .pccl_zero_cta import get_workspace
+            dispatch_width = (x.size(1) + (x.size(1) // 128 * _wire_scale_bytes())) // 2
+        if not zero_cta or token_capacity <= 0 or chunks != 2 or capacity % chunks or not fused_return:
+            raise ValueError("Zero-CTA requires compact two-chunk dispatch and fused return")
+        from .pccl_zero_cta import get_workspace
 
-                packet_bytes = token_capacity * dispatch_width * 2 + routes_per_peer * 16
-                if contiguous_live:
-                    packet_bytes += CONTIGUOUS_PACKET_ALIGNMENT
-                workspace = get_workspace(group, x.device, (chunks, peers, packet_bytes), main)
-                dy_workspace = workspace
-                dy_packet_bytes = packet_bytes
-                if fp8_wire and not fp8_wire_dy:
-                    dy_packet_bytes = token_capacity * x.shape[1] * 2 + routes_per_peer * 16 + CONTIGUOUS_PACKET_ALIGNMENT
-                    dy_workspace = get_workspace(group, x.device, (chunks, peers, dy_packet_bytes), main)
-                    dy_workspace.prepare_copy_engine(main)
-                if host_live:
-                    workspace.prepare_copy_engine(main)
-                if early_ready:
-                    workspace.announce_receive_ready(comm)
-            native_readback = workspace.prepare_native_count_readback(main) if native_counts else ()
-            if shared_live_placement == "pack":
-                schedule.launch_shared_and_aux()
-            packets, pos, dispatch_counts, *dy_send_offsets = pack_compact(
-                dispatch_x, ids, p, experts, peers, routes_per_peer, token_capacity,
-                output=workspace.outgoing if workspace is not None else None,
-                save_dy_offsets=compact_dy, chunks=chunks, coalesced_dy=coalesced_backward,
-                live_only=live_dispatch or host_live, plan_only=host_live and (planned_live or not fused_host),
-                fused_host=fused_host and not planned_live, contiguous=contiguous_live,
-                native_counts=native_readback, block_plan=block_plan, fp8_lanes=8 if fused_x else 0,
-                panel_scales=x_panel_scale if fused_x else None, omit_scales=omit_wire_scales,
+        packet_bytes = token_capacity * dispatch_width * 2 + routes_per_peer * 16
+        if contiguous_live:
+            packet_bytes += CONTIGUOUS_PACKET_ALIGNMENT
+        workspace = get_workspace(group, x.device, (chunks, peers, packet_bytes), main)
+        dy_workspace = workspace
+        dy_packet_bytes = packet_bytes
+        if fp8_wire and not fp8_wire_dy:
+            dy_packet_bytes = token_capacity * x.shape[1] * 2 + routes_per_peer * 16 + CONTIGUOUS_PACKET_ALIGNMENT
+            dy_workspace = get_workspace(group, x.device, (chunks, peers, dy_packet_bytes), main)
+            dy_workspace.prepare_copy_engine(main)
+        if host_live:
+            workspace.prepare_copy_engine(main)
+        if early_ready:
+            workspace.announce_receive_ready(comm)
+        native_readback = workspace.prepare_native_count_readback(main) if native_counts else ()
+        if shared_live_placement == "pack":
+            schedule.launch_shared_and_aux()
+        packets, pos, dispatch_counts, *dy_send_offsets = pack_compact(
+            dispatch_x, ids, p, experts, peers, routes_per_peer, token_capacity,
+            output=workspace.outgoing,
+            save_dy_offsets=compact_dy, chunks=chunks, coalesced_dy=coalesced_backward,
+            live_only=live_dispatch or host_live, plan_only=host_live and (planned_live or not fused_host),
+            fused_host=fused_host and not planned_live, contiguous=contiguous_live,
+            native_counts=native_readback, block_plan=block_plan, fp8_lanes=8 if fused_x else 0,
+        )
+        if fp8_wire and not fp8_wire_dy:
+            dy_send_offsets[0] = blockscale_fp8.extension().reindex_dy(
+                dy_send_offsets[0], packet_bytes // 2, dy_packet_bytes // 2, dispatch_width, x.size(1),
             )
-            if fp8_wire and not fp8_wire_dy:
-                dy_send_offsets[0] = blockscale_fp8.extension().reindex_dy(
-                    dy_send_offsets[0], packet_bytes // 2, dy_packet_bytes // 2, dispatch_width, x.size(1),
-                )
-            if native_counts:
-                count_ready = workspace.native_count_ready
-            elif fused_host and not planned_live:
-                count_ready = workspace.read_counts(dispatch_counts, main, after_pack=True)
-            elif host_live:
-                counts, pack_offsets, *staged_routes = dispatch_counts
-                count_ready = workspace.read_counts(counts, main)
-                extension().pack_live_tokens(dispatch_x.contiguous(), pack_offsets, counts, packets, token_capacity, *staged_routes)
-            if zero_cta_forward_return:
-                return_workspace = get_workspace(
-                    group, x.device, (chunks, peers, routes_per_peer * stride), main,
-                )
-                if live_forward_return or live_grad_return:
-                    return_workspace.prepare_pull(main)
-                returned = return_workspace.incoming.view(chunks * size, stride)
-            else:
-                returned = torch.empty(
-                    (chunks * size, stride), dtype=torch.uint8, device=x.device,
-                )
+        if native_counts:
+            count_ready = workspace.native_count_ready
+        elif fused_host and not planned_live:
+            count_ready = workspace.read_counts(dispatch_counts, main, after_pack=True)
+        elif host_live:
+            counts, pack_offsets, *staged_routes = dispatch_counts
+            count_ready = workspace.read_counts(counts, main)
+            extension().pack_live_tokens(dispatch_x.contiguous(), pack_offsets, counts, packets, token_capacity, *staged_routes)
+        if zero_cta_forward_return:
+            return_workspace = get_workspace(
+                group, x.device, (chunks, peers, routes_per_peer * stride), main,
+            )
+            if live_forward_return or live_grad_return:
+                return_workspace.prepare_pull(main)
+            returned = return_workspace.incoming.view(chunks * size, stride)
         else:
-            payload, pos, _ = pack(x, ids, p, experts, peers, capacity, chunks)
-            returned = torch.empty_like(payload)
-            packets = payload.view(chunks, size, payload.shape[1])
+            returned = torch.empty(
+                (chunks * size, stride), dtype=torch.uint8, device=x.device,
+            )
 
         comm.wait_stream(main)
         both_weight_layouts = fp8_backward and os.environ.get("MEGA_MOE_FP8_DUAL_WEIGHT_LAYOUT") == "1"
-        ctx.wgrad_scale_format = blockscale_fp8.compact_wgrad_scale_format() if fp8 else 0
-        packed_projection = fp8 and (
-            os.environ.get("MEGA_MOE_FP8_COMMON_PROJECTION_UE8M0") == "1"
-            or os.environ.get("MEGA_MOE_FP8_COMMON_PROJECTION_BF16_SCALES") == "1"
-        )
-        projection_scale_format = ctx.wgrad_scale_format if packed_projection else 0
         # Stop the copy-stream dependency at the packet boundary. Start FC1
         # conversion on main before the host waits for peer counts.
         packed_w1 = None
         if fp8 and host_live and os.environ.get("MEGA_MOE_FP8_CAST_DURING_DISPATCH") == "1":
             t1 = pointers(w1, cache=os.environ.get("MEGA_MOE_CACHE_WEIGHT_POINTERS") == "1")
-            packed_w1 = blockscale_fp8.weights(t1, w1[0], both=both_weight_layouts,
-                                               packed_scales=projection_scale_format)
-        if workspace is not None:
-            incoming = workspace.incoming
-            events = []
+            packed_w1 = blockscale_fp8.weights(t1, w1[0], both=both_weight_layouts)
+        incoming = workspace.incoming
+        events = []
+        if host_live:
+            if shared_live_placement == "counts":
+                schedule.launch_shared_and_aux()
+            if schedule is not None and schedule.on_count_wait is not None:
+                launch_shared = schedule.on_count_wait
+                schedule.on_count_wait = None
+                launch_shared()
+            count_ready.synchronize()
+            if live_dy or live_forward_return or live_grad_return:
+                # Another forward can reuse the workspace before this layer runs backward.
+                live_counts = workspace.host_counts.clone()
+        for i in range(chunks):
             if host_live:
-                if shared_live_placement == "counts":
-                    schedule.launch_shared_and_aux()
-                if schedule is not None and schedule.on_count_wait is not None:
-                    launch_shared = schedule.on_count_wait
-                    schedule.on_count_wait = None
-                    launch_shared()
-                count_ready.synchronize()
-                if live_dy or live_forward_return or live_grad_return:
-                    # Another forward can reuse the workspace before this layer runs backward.
-                    live_counts = workspace.host_counts.clone()
-            for i in range(chunks):
-                if host_live:
-                    events.append(workspace.exchange_live_copy_engine(
-                        i, dispatch_width, token_capacity, routes_per_peer, comm,
-                        ready_already=early_ready and (i == 0 or early_mode == "1"),
-                        contiguous=contiguous_live,
-                    ))
-                elif live_dispatch:
-                    events.append(workspace.exchange_live(
-                        i, *dispatch_counts, x.shape[1], token_capacity, routes_per_peer, comm,
-                    ))
-                else:
-                    events.append(workspace.exchange(i, comm))
-                if i == 0 and schedule is not None:
-                    schedule.launch_shared_and_aux()
-            if schedule is not None and schedule.on_dispatch_enqueued is not None:
-                submit_aux = schedule.on_dispatch_enqueued
-                schedule.on_dispatch_enqueued = None
-                submit_aux()
-        else:
-            incoming = torch.empty_like(packets)
-            events = [enqueue(incoming[i], packets[i], group, comm) for i in range(chunks)]
-        b1, b2 = w1[0].unsqueeze(0), w2[0].unsqueeze(0)
+                events.append(workspace.exchange_live_copy_engine(
+                    i, dispatch_width, token_capacity, routes_per_peer, comm,
+                    ready_already=early_ready and (i == 0 or early_mode == "1"),
+                    contiguous=contiguous_live,
+                ))
+            elif live_dispatch:
+                events.append(workspace.exchange_live(
+                    i, *dispatch_counts, x.shape[1], token_capacity, routes_per_peer, comm,
+                ))
+            else:
+                events.append(workspace.exchange(i, comm))
+            if i == 0 and schedule is not None:
+                schedule.launch_shared_and_aux()
+        if schedule is not None and schedule.on_dispatch_enqueued is not None:
+            submit_aux = schedule.on_dispatch_enqueued
+            schedule.on_dispatch_enqueued = None
+            submit_aux()
+        b1 = w1[0].unsqueeze(0)
         cache_tables = os.environ.get("MEGA_MOE_CACHE_WEIGHT_POINTERS") == "1"
         if packed_w1 is None:
             t1 = pointers(w1, cache=cache_tables)
         t2 = pointers(w2, cache=cache_tables)
-        x_projection_scales = None
-        if packed_projection:
-            if not (projection_scale_format and broadcast_scales and both_weight_layouts and x_panel_scale is not None):
-                raise ValueError("Compact FC1 and dH require broadcast scales and dual weight layouts")
-            x_projection_scales = blockscale_fp8.packed_panel_scale(x_panel_scale, projection_scale_format)
         fc2_weight_ready = None
         if fp8:
             if os.environ.get("MEGA_MOE_FP8_OVERLAP_FC2_WEIGHT_CAST") == "1":
                 cast_stream = _forward_scale_stream(x.device)
                 cast_stream.wait_stream(main)
                 with torch.cuda.stream(cast_stream):
-                    packed_w2 = blockscale_fp8.weights(t2, w2[0], both=both_weight_layouts,
-                                                       packed_scales=projection_scale_format)
+                    packed_w2 = blockscale_fp8.weights(t2, w2[0], both=both_weight_layouts)
                     fc2_weight_ready = cast_stream.record_event()
                 for tensor in (*w2, t2):
                     tensor.record_stream(cast_stream)
             else:
                 packed_w2 = None
             if packed_w1 is None:
-                packed_w1 = blockscale_fp8.weights(t1, w1[0], both=both_weight_layouts, packed_scales=projection_scale_format)
+                packed_w1 = blockscale_fp8.weights(t1, w1[0], both=both_weight_layouts)
             if packed_w2 is None:
-                packed_w2 = blockscale_fp8.weights(t2, w2[0], both=both_weight_layouts, packed_scales=projection_scale_format)
+                packed_w2 = blockscale_fp8.weights(t2, w2[0], both=both_weight_layouts)
             q1, q2 = packed_w1[:2], packed_w2[:2]
-            if packed_projection:
-                q1 = (packed_w1[0], packed_w1[4])
         saved=[];sends=[];done=[]
         compressed_x = []
-        prepack_x = (x_panel_scale is not None and compressed_wgrad and wgrad_precision == "fp8"
-                     and chunks == 2 and os.environ.get("MEGA_MOE_FP8_PREPACK_SHARED_X") == "forward")
-        prepack_h = (
-            prepack_x and fp8_scatter and fused_pointwise and not save_h and w1[0].size(0) <= 2048
-            and os.environ.get("MEGA_MOE_FP8_FUSE_DZ") == "1"
-            and os.environ.get("MEGA_MOE_FP8_FORWARD_PREPACK_H") == "1"
-        )
         fuse_return_metadata = (
             fp8_scatter and reuse_inverse and fp8_unpack and token_capacity > 0 and compact_dy
-            and workspace is not None and return_workspace is not None
+            and return_workspace is not None
             and zero_cta_forward_return and zero_cta_grad_return and live_grad_return and sendrecv_chunk == -1
             and fused_pointwise and x.size(1) == 2048 and w1[0].size(0) <= 2048
             and os.environ.get("MEGA_MOE_FP8_FUSE_DZ") == "1"
             and os.environ.get("MEGA_MOE_FP8_POINTWISE_PANEL_LANES") in ("8", "16")
             and os.environ.get("MEGA_MOE_FP8_FUSE_RETURN_METADATA") == "1"
         )
-        activation_h = []
         group_source_peer = fp8 and os.environ.get("MEGA_MOE_FP8_GROUP_RECEIVE_BY_PEER") == "1"
         swiglu_lanes = 32
-        if prepack_h or (x_panel_scale is None and (compressed_wgrad or bf16_backward)):
+        if compressed_wgrad or bf16_backward:
             swiglu_lanes = int(os.environ.get("MEGA_MOE_FP8_FORWARD_SWIGLU_LANES", "32"))
         packed_x = ()
-        if ctx.wgrad_scale_format and (wgrad_precision != "fp8" or not prepack_x or not prepack_h):
-            raise ValueError("Compact weight-gradient scales require FP8 with cached X and H")
         ctx.token_wgrad_prepack = os.environ.get("MEGA_MOE_FP8_TOKEN_WGRAD_PREPACK")
         ctx.bf16_fc2_wgrad = os.environ.get("MEGA_MOE_FP8_BF16_FC2_WGRAD") == "1"
         if ctx.bf16_fc2_wgrad and (
@@ -575,10 +492,8 @@ class DirectPipelinedExperts(torch.autograd.Function):
         ):
             raise ValueError("BF16 FC2 weight gradients require the Qwen expert shapes and per-token X-only prepack")
         if ctx.token_wgrad_prepack is not None:
-            supported = ("x", "x_dy", "x_dy_lookahead", "x_dy_after_dx",
-                         "x_dy_split", "x_dy_split_lookahead", "x_dy_split_after_dx")
-            if (ctx.token_wgrad_prepack not in supported
-                    or prepack_x or x_panel_scale is not None or wgrad_precision != "fp8" or weight_gate is None
+            if (ctx.token_wgrad_prepack != "x"
+                    or wgrad_precision != "fp8" or weight_gate is None
                     or os.environ.get("MEGA_MOE_SEGMENTED_WGRAD") != "1"
                     or os.environ.get("MEGA_MOE_FP8_WGRAD_PACK_AIU") != "1"
                     or os.environ.get("MEGA_MOE_FP8_WGRAD_PACK_PREFETCH_SCALES") != "1"
@@ -603,7 +518,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
             inputs = (*compressed_x, saved[3], last_rows)
             with torch.cuda.stream(stream):
                 packed = blockscale_fp8.extension().prepack_token_wgrad(
-                    *inputs, threads=ctx.token_wgrad_threads, **blockscale_fp8.token_wgrad_repack_options(),
+                    *inputs, threads=ctx.token_wgrad_threads,
                 )
             for tensor in inputs:
                 tensor.record_stream(stream)
@@ -617,8 +532,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 live_only=live_dispatch or host_live, contiguous=contiguous_live, fp8=fp8_unpack,
                 wire_fp8=fp8_wire, dy_peer_stride=dy_packet_bytes // 2 if fp8_wire else 0,
                 materialize_bf16=not compressed_wgrad,
-                wire_scales=x_panel_scale if omit_wire_scales else None, group_source_peer=group_source_peer,
-                broadcast_scales=broadcast_scales, forward_return=prepared_return,
+                group_source_peer=group_source_peer, forward_return=prepared_return,
             )
 
         next_chunk = None
@@ -650,28 +564,23 @@ class DirectPipelinedExperts(torch.autograd.Function):
                     tensor.record_stream(main)
             else:
                 main.wait_event(event)
-            if token_capacity:
-                received = next_chunk if i == 1 and next_chunk is not None else unpack_chunk(i)
-                gx, gp, mapping, rows, tiles, *chunk_dy_offsets = received
-                if fp8_unpack:
-                    chunk_dy_offsets, gx_fp8 = chunk_dy_offsets[:-2], chunk_dy_offsets[-2:]
-                inverse = None
-                if fuse_return_metadata:
-                    *chunk_dy_offsets, inverse = chunk_dy_offsets
-                dy_source_offsets.extend(chunk_dy_offsets)
-            else:
-                gx, gp, mapping, rows, tiles = unpack(incoming[i], x.shape[1], experts)
+            received = next_chunk if i == 1 and next_chunk is not None else unpack_chunk(i)
+            gx, gp, mapping, rows, tiles, *chunk_dy_offsets = received
+            if fp8_unpack:
+                chunk_dy_offsets, gx_fp8 = chunk_dy_offsets[:-2], chunk_dy_offsets[-2:]
+            inverse = None
+            if fuse_return_metadata:
+                *chunk_dy_offsets, inverse = chunk_dy_offsets
+            dy_source_offsets.extend(chunk_dy_offsets)
             if compressed_wgrad:
                 compressed_x.extend(gx_fp8)
-            else:
-                poison_tail(gx,rows)
             # Both received token segments are complete at the second unpack.
             if i == 1 and token_pack_stage == "after_unpack":
                 packed_x, pack_stream = pack_token_x(rows)
-            if fp8_unpack and token_capacity:
-                z = blockscale_fp8.matmul(gx_fp8, q1, rows, mapping, x_projection_scales)
+            if fp8_unpack:
+                z = blockscale_fp8.matmul(gx_fp8, q1, rows)
             elif fp8:
-                z = blockscale_fp8.linear(gx, q1, rows, mapping)
+                z = blockscale_fp8.linear(gx, q1, rows)
             else:
                 z = gemm(gx,b1,rows,tiles,t1)
             if i == 0 and receive_stage == "after_first_fc1":
@@ -687,19 +596,17 @@ class DirectPipelinedExperts(torch.autograd.Function):
             if fp8_scatter:
                 from .fp8_scatter import return_wire
 
-                activations = blockscale_fp8.extension().rows(z, rows, gp, swiglu_lanes, save_h=prepack_h)
-                if prepack_h:
-                    activation_h.append(activations.pop())
+                activations = blockscale_fp8.extension().rows(z, rows, gp, swiglu_lanes)
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 wire, inverse = return_wire(
                     activations, q2, rows, mapping, gp, inverse=inverse if fuse_return_metadata else None,
                     output=output, prepare_header=not fuse_return_metadata,
                 )
             elif fp8:
-                y = blockscale_fp8.linear(z, q2, rows, mapping, probabilities=gp)
+                y = blockscale_fp8.linear(z, q2, rows, probabilities=gp)
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 wire = extension().backward_pack(y, gp, mapping, output)
-            elif fused_return:
+            else:
                 from .fused_return import return_wire
                 result=return_wire(
                     h,w2[0],t2,rows,tiles,gp,mapping,return_inverse=reuse_inverse,
@@ -708,9 +615,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 )
                 if reuse_inverse:wire,inverse=result
                 else:wire=result
-            else:
-                y=gemm(h,b2,rows,tiles,t2)
-                wire=extension().backward_pack(y,gp,mapping)
             sends.append(wire)
             ready=torch.cuda.Event();ready.record(main)
             if schedule is not None and i == chunks - 1:
@@ -737,32 +641,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if ctx.token_wgrad_prepack and token_pack_stage is None:
             width = 6 + int(save_h) + int(reuse_inverse)
             packed_x, pack_stream = pack_token_x(saved[width + 3])
-        overlap_pack = bool(ctx.token_wgrad_prepack) or (
-            prepack_h and os.environ.get("MEGA_MOE_FP8_FORWARD_PREPACK_OVERLAP") == "late"
-        )
-        if prepack_x:
-            width = 6 + int(save_h) + int(reuse_inverse)
-            pack_stream = _dy_wgrad_pack_stream(x.device) if overlap_pack else main
-            if overlap_pack:
-                pack_stream.wait_stream(main)
-            rows = (saved[3], saved[width + 3])
-            inputs = (compressed_x[0], compressed_x[2], *rows, x_panel_scale)
-            with torch.cuda.stream(pack_stream):
-                packed_x = blockscale_fp8.extension().prepack_shared_x(
-                    *inputs, packed_scales=ctx.wgrad_scale_format,
-                )
-                if prepack_h:
-                    packed_x.extend(blockscale_fp8.extension().prepack_wgrad_h(
-                        *activation_h, *rows, packed_x[0], packed_scales=ctx.wgrad_scale_format,
-                    ))
-            if overlap_pack:
-                for tensor in (*inputs, *activation_h):
-                    tensor.record_stream(pack_stream)
-            activation_h.clear()
-        ctx.packed_x_count = len(packed_x)
-        if packed_x and (ctx.token_wgrad_prepack or os.environ.get("MEGA_MOE_FP8_DROP_PREPACKED_X_SOURCE") == "1"):
+        if packed_x:
             compressed_x = ()
             gx_fp8 = ()
+        ctx.packed_x_count = len(packed_x)
         ctx.compressed_x_count = len(compressed_x)
         for event in done:main.wait_event(event)
         if (
@@ -777,7 +659,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
             output = extension().sum_with_shared(returned, pos, shared.view_as(x))
         else:
             output, _ = extension().sum(returned, pos, x.shape[1], with_probability=not fuse_return_metadata)
-        if overlap_pack and pack_stream != main:
+        if packed_x and pack_stream != main:
             main.wait_stream(pack_stream)
             for tensor in packed_x:
                 tensor.record_stream(main)
@@ -793,14 +675,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
         ctx.weight_gate = weight_gate is not None
         ctx.cache_tables = cache_tables
         ctx.save_h=save_h
-        ctx.fused_return=fused_return
         ctx.reuse_inverse=reuse_inverse
         ctx.fuse_return_metadata = fuse_return_metadata and fp8_backward
         ctx.fp8_scatter = fp8_scatter and fp8_backward
         ctx.fp8_wire_dy=fp8_wire_dy
-        ctx.omit_wire_scales = omit_wire_scales
-        ctx.broadcast_scales = broadcast_scales
-        ctx.x_panel_scale = x_panel_scale
         ctx.fp8_unpack = (fp8_backward and fp8_unpack) or fp8_wire_dy
         ctx.fp8 = fp8_backward
         ctx.fp8_wgrad = fp8_backward and wgrad_precision == "fp8"
@@ -810,13 +688,11 @@ class DirectPipelinedExperts(torch.autograd.Function):
         ctx.dy_workspace = dy_workspace if compact_dy else None
         ctx.live_dy_counts = live_counts if live_dy else None
         ctx.live_return_counts = live_counts if live_grad_return else None
-        ctx.return_token_capacity = token_capacity
         ctx.shared_overlap_schedule = schedule
         if schedule is not None:
-            schedule.panel_scale_group = group if x_panel_scale is not None else None
             schedule.dispatch_workspace = (
                 dy_workspace, dy_send_offsets[0], chunks, x.shape[1], coalesced_backward,
-                ctx.live_dy_counts, fp8_wire_dy, omit_wire_scales,
+                ctx.live_dy_counts, fp8_wire_dy,
             )
         ctx.zero_cta_gradient_return = zero_cta_grad_return
         ctx.coalesced_backward = coalesced_backward
@@ -825,12 +701,8 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if fp8_backward:
             # Only the dgrad layout needs to survive forward in the fused variant.
             offset = 2 if both_weight_layouts else 0
-            if packed_projection:
-                quantized_weights = (*packed_w1[2:4], packed_w2[2], packed_w2[5])
-            else:
-                quantized_weights = (*packed_w1[offset:], *packed_w2[offset:])
+            quantized_weights = (*packed_w1[offset:], *packed_w2[offset:])
         ctx.both_weight_layouts = both_weight_layouts
-        ctx.packed_projection = packed_projection
         ctx.compressed_wgrad = compressed_wgrad
         ctx.save_for_backward(pos,t1,t2,*weights,*quantized_weights,*compressed_x,*packed_x,*dy_offsets,*saved)
         return output
@@ -843,42 +715,28 @@ class DirectPipelinedExperts(torch.autograd.Function):
         weights=tensors[:ctx.experts*2];saved=tensors[ctx.experts*2:]
         assert tuple(w.data_ptr() for w in weights)==ctx.weight_pointers
         w1,w2=weights[:ctx.experts],weights[ctx.experts:]
-        b1,b2=w1[0].unsqueeze(0),w2[0].unsqueeze(0)
+        b2=w2[0].unsqueeze(0)
         if ctx.fp8:
             q1, q2 = saved[:2], saved[2:4]
             saved = saved[4:]
         compressed = [] if ctx.compressed_wgrad else None
         compressed_x, saved = saved[:ctx.compressed_x_count], saved[ctx.compressed_x_count:]
         packed_x, saved = saved[:ctx.packed_x_count], saved[ctx.packed_x_count:]
-        reblock_dz = ctx.fp8_wgrad and os.environ.get("MEGA_MOE_FP8_COMPRESSED_DZ_WGRAD") in ("1", "direct")
-        compressed_dz = []
-        if reblock_dz and (not ctx.compressed_wgrad or compressed_x or not packed_x or not ctx.fp8_scatter or not ctx.weight_gate):
-            raise ValueError("Compressed dZ gradients require cached X, FP8 scatter and stream-ordered wgrad")
-        reuse_h = ctx.packed_x_count == 5
-        compact_swiglu_warps = int(os.environ.get("MEGA_MOE_FP8_SWIGLU_COMPACT_ONLY", "0")) if ctx.fp8_wgrad else 0
         chunks,size=ctx.chunks,ctx.size;dy=dy.contiguous();ext=extension()
         main=torch.cuda.current_stream(dy.device);comm=comm_stream(dy.device)
         workspace = ctx.dy_workspace
         coalesced = ctx.coalesced_backward
         dense_dx = os.environ.get("MEGA_MOE_FP8_DENSE_DX_PAYLOAD") == "1"
         stride = dy.shape[1] * 2 + (0 if dense_dx else 16)
-        grouped_return_mode = os.environ.get("MEGA_MOE_FP8_GROUP_DX_BY_TOKEN")
-        if grouped_return_mode not in (None, "1", "direct", "direct_comm"):
-            raise ValueError("Unexpected grouped dX return mode")
-        grouped_return = grouped_return_mode is not None
-        direct_singleton = grouped_return_mode in ("direct", "direct_comm")
-        reduce_return_on_comm = grouped_return_mode == "direct_comm"
         return_workspace = None
         if ctx.zero_cta_gradient_return:
-            if not ctx.fused_return:
-                raise ValueError("Zero-CTA gradient return requires the direct scatter path")
             from .pccl_zero_cta import get_workspace
 
             peers = ctx.group.size()
             return_workspace = get_workspace(
                 ctx.group, dy.device, (chunks, peers, (size // peers) * stride), main,
             )
-            if ctx.live_return_counts is not None and not grouped_return:
+            if ctx.live_return_counts is not None:
                 return_workspace.prepare_pull(main)
             returned = return_workspace.incoming.view(chunks * size, stride)
         else:
@@ -896,14 +754,12 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if last_dx_stream not in (None, "normal", "high") or (last_dx_stream and not compact_probability):
             raise ValueError("Separate final FP8 dX requires a compact probability return")
 
-        if dense_dx and (not compact_probability or not ctx.zero_cta_gradient_return or grouped_return
+        if dense_dx and (not compact_probability or not ctx.zero_cta_gradient_return
                          or dy.shape[1] != 2048 or deferred_input is None):
             raise ValueError("Headerless FP8 dX requires split zero-CTA returns and compact dP")
         bf16_dx = ctx.fp8_scatter and os.environ.get("MEGA_MOE_FP8_BF16_DX") == "1"
         if bf16_dx and (not dense_dx or not ctx.fuse_return_metadata or last_dx_stream):
             raise ValueError("BF16 dX requires prepared headerless returns on the main stream")
-        if compact_swiglu_warps and not (dense_dx and reblock_dz and reuse_h and not bf16_dx):
-            raise ValueError("Compact-only SwiGLU requires dense dX, reblocked dZ and cached H")
         if compact_probability:
             if (
                 deferred_input is None or deferred_input.mode != "early_dp"
@@ -918,20 +774,16 @@ class DirectPipelinedExperts(torch.autograd.Function):
             probability_stream = (
                 comm if os.environ.get("MEGA_MOE_FP8_DP_ON_RETURN_STREAM") == "1" else _probability_stream(dy.device)
             )
-        dy_panel_scale = None
         if workspace is not None:
             send_offsets, *rest = saved
             receive_offsets, saved = rest[:chunks], rest[chunks:]
             schedule = ctx.shared_overlap_schedule
             if schedule is not None and schedule.events is not None:
                 events, schedule.events = schedule.events, None
-                dy_panel_scale, schedule.dy_panel_scale = schedule.dy_panel_scale, None
             else:
-                if ctx.x_panel_scale is not None:
-                    dy_panel_scale = blockscale_fp8.shared_panel_scale(dy, ctx.group)
                 events = enqueue_compact_dy(
                     dy, send_offsets, workspace, chunks, main, comm, coalesced, live_counts=ctx.live_dy_counts,
-                    fp8_wire=ctx.fp8_wire_dy, panel_scale=dy_panel_scale, omit_scales=ctx.omit_wire_scales,
+                    fp8_wire=ctx.fp8_wire_dy,
                 )
             incoming = workspace.incoming
         else:
@@ -942,33 +794,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 enqueue(incoming[i * size:(i + 1) * size], wire[i * size:(i + 1) * size],
                         ctx.group, comm) for i in range(chunks)
             ]
-        dy_projection_scales = (
-            blockscale_fp8.packed_panel_scale(dy_panel_scale, ctx.wgrad_scale_format) if ctx.packed_projection else None
-        )
-        grouped_workspace = None
-        if grouped_return:
-            if (
-                probability_workspace is None or workspace is None or last_dx_stream is not None
-                or dy.size(1) != 2048 or pos.size(1) != 8 or not ctx.fp8_wire_dy or not ctx.omit_wire_scales
-                or not ctx.return_token_capacity
-            ):
-                raise ValueError("Grouped dX return requires compact dP and two shared-scale FP8 packets")
-            token_capacity = ctx.return_token_capacity
-            routes_per_peer = size // peers
-            packet_stride = workspace.outgoing.shape[-1] // 2
-            grouped_stride = token_capacity + routes_per_peer if direct_singleton else token_capacity
-            grouped_workspace = get_workspace(ctx.group, dy.device, (chunks, peers, grouped_stride * stride), main)
-            grouped_workspace.prepare_pull(main)
-            token_counts = _grouped_return_counts(ctx.live_return_counts)
-            grouped_pos = ext.remap_token_return_positions(
-                pos, send_offsets, routes_per_peer, grouped_stride, packet_stride,
-            )
-        if (not packed_x and ctx.x_panel_scale is not None and chunks == 2
-                and os.environ.get("MEGA_MOE_FP8_PREPACK_SHARED_X") == "1"):
-            width = 6 + int(ctx.save_h) + int(ctx.reuse_inverse)
-            packed_x = blockscale_fp8.extension().prepack_shared_x(
-                compressed_x[0], compressed_x[2], saved[3], saved[width + 3], ctx.x_panel_scale,
-            )
         if ctx.fp8 and not ctx.both_weight_layouts:
             q1 = blockscale_fp8.transpose_weights(q1)
             q2 = blockscale_fp8.transpose_weights(q2)
@@ -981,88 +806,21 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if segmented and os.environ.get('MEGA_MOE_WGRAD_PRESET', 'default') != 'default':
             raise ValueError('Segmented wgrad requires the native default math')
         segments=[]
-        packed_dy = ()
-        packed_dy_ready = None
-        fc2_queued = False
-        early_fc2_stage = os.environ.get("MEGA_MOE_FP8_EARLY_FC2_WGRAD")
-        fc2_early_quarters = {"split_25": 1, "split_50": 2, "split_75": 3}.get(early_fc2_stage, 0)
-        fc2_split = ctx.experts * fc2_early_quarters // 4
-        prepack_dy = (
-            ctx.fp8_wgrad and ctx.compressed_wgrad and ctx.weight_gate
-            and chunks == 2 and not compressed_x and len(packed_x) == 5
-            and os.environ.get("MEGA_MOE_FP8_WGRAD_COMPACT_DY_SCALES") == "1"
-            and os.environ.get("MEGA_MOE_FP8_PREPACK_DY") == "1"
-        )
-        wire_dy_stage = os.environ.get("MEGA_MOE_FP8_PREPACK_DY_FROM_WIRE")
-        if wire_dy_stage is not None and (
-            wire_dy_stage not in ("early", "first_return", "fused_second") or not prepack_dy or workspace is None
-            or coalesced or not ctx.fp8_wire_dy or not ctx.omit_wire_scales or not ctx.reuse_inverse
-            or early_fc2_stage != "when_ready"
-        ):
-            raise ValueError("Direct dY prepacking requires two shared-scale FP8 packets and saved inverse routes")
-        fp8_packed = None
         ready_wgrad = None
-        early_fp8_pack = ctx.fp8_wgrad and os.environ.get("MEGA_MOE_FP8_EARLY_WGRAD") == "1"
         launch_after_pointwise = (
             ctx.weight_gate and (ctx.fused_pointwise or ctx.save_h)
-            and (early_fp8_pack or os.environ.get("MEGA_MOE_SIDE_WGRAD_READY") == "pointwise")
+            and os.environ.get("MEGA_MOE_SIDE_WGRAD_READY") == "pointwise"
         )
         width = 6 + int(ctx.save_h) + int(ctx.reuse_inverse)
-        split_dz = os.environ.get("MEGA_MOE_FP8_SPLIT_DZ_PACK")
-        expert_split = int(os.environ.get("MEGA_MOE_FP8_DZ_EXPERT_SPLIT", "0"))
-        inline_dz_threads = int(os.environ.get("MEGA_MOE_FP8_INLINE_DZ_COMPACT", "0"))
-        if inline_dz_threads and (split_dz or not reblock_dz or inline_dz_threads not in (256, 512)):
-            raise ValueError("Inline FP8 dZ compaction requires the direct blockscale path and 256 or 512 threads")
-        staged_compact_dz = split_dz in ("whole_compact", "whole_compact_after_dx", "whole_wide_compact_after_dx")
-        wide_dz = split_dz in ("whole_wide", "whole_wide_after_dx", "whole_wide_compact_after_dx")
-        after_dx = bool(split_dz and split_dz.endswith("_after_dx"))
-        if expert_split and (split_dz != "whole_after_dx" or not 0 < expert_split < dt1.numel()):
-            raise ValueError("Expert-range dZ packing requires whole_after_dx and an interior expert split")
         reserve_dx_sms = int(os.environ.get("MEGA_MOE_FP8_LAST_DX_RESERVE_SMS", "0"))
         if reserve_dx_sms and (not ctx.fp8_scatter or reserve_dx_sms < 0):
             raise ValueError("The dX reservation requires FP8 scatter and a positive SM count")
-        if split_dz:
-            if split_dz not in ("pointwise", "first_return", "whole", "whole_wide", "whole_after_dx",
-                                "whole_wide_after_dx") and not staged_compact_dz:
-                raise ValueError(f"Unknown dZ packing schedule {split_dz!r}")
-            if (not reblock_dz or not prepack_dy or early_fp8_pack
-                    or os.environ.get("MEGA_MOE_FP8_COMPRESSED_DZ_WGRAD") != "direct"):
-                raise ValueError("Staged dZ packing requires two chunks and cached shared-scale operands")
-        staged_dz = ()
-        staged_dz_ready = None
-        dz_parts = ()
-
-        def prepack_dz(activation, staged=(), ready=None):
-            producer = blockscale_fp8._dz_pack_stream(dy.device)
-            if ready is None:
-                producer.wait_stream(main)
-            else:
-                producer.wait_event(ready)
-            first_rows, second_rows = saved[3], saved[width + 3]
-            second_capacity = saved[width + 5].size(0)
-            operands = (list(activation), first_rows, second_rows, packed_x[0], second_capacity)
-            pack = blockscale_fp8.extension().prepack_split_dz
-            ready_parts = ()
-            with torch.cuda.stream(producer):
-                if expert_split:
-                    result = pack(*operands, [], expert_end=expert_split)
-                    first_ready = producer.record_event()
-                    result = pack(*operands, result, expert_begin=expert_split, expert_end=dt1.numel())
-                    ready_parts = ((0, expert_split, first_ready), (expert_split, dt1.numel(), producer.record_event()))
-                else:
-                    result = pack(*operands, list(staged), wide=wide_dz, compact=staged_compact_dz)
-            for tensor in (*activation, first_rows, second_rows, packed_x[0]):
-                tensor.record_stream(producer)
-            return result, None if ready_parts else producer.record_event(), ready_parts
-
         def unpack_dy(chunk, mapping):
             wire = incoming.flatten(0, 1) if coalesced else incoming[chunk]
             if ctx.fp8_unpack:
                 return ext.unpack_compact_dy_fp8(
                     wire, receive_offsets[chunk], mapping, dy.shape[1], ctx.fp8, ctx.fp8_wire_dy,
                     not ctx.compressed_wgrad or ctx.bf16_fc2_wgrad or not ctx.fp8_wire_dy,
-                    dy_panel_scale if ctx.omit_wire_scales else None,
-                    ctx.broadcast_scales,
                 )
             return (ext.unpack_compact_dy(wire, receive_offsets[chunk], mapping, dy.shape[1]),)
 
@@ -1072,7 +830,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if lookahead not in (None, "as_ready", "pointwise", *projection_modes):
             raise ValueError("Invalid second dY receive schedule")
         if project_second and (not ctx.fp8 or not ctx.fp8_unpack or not ctx.fused_pointwise
-                               or saved[5].size(1) > 2048 or wire_dy_stage == "fused_second"
+                               or saved[5].size(1) > 2048
                                or os.environ.get("MEGA_MOE_FP8_FUSE_DZ") != "1"):
             raise ValueError("Second dH lookahead requires independent FP8 receive and fused SwiGLU")
         second_input_ready = main.record_event() if project_second else None
@@ -1090,86 +848,21 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 second = unpack_dy(1, mapping)
                 packed = side.record_event()
                 if project_second:
-                    projection = blockscale_fp8.matmul(second[1:], q2, rows, mapping, dy_projection_scales)
+                    projection = blockscale_fp8.matmul(second[1:], q2, rows)
                     projection_ready = side.record_event()
             for tensor in (mapping, rows, receive_offsets[1]):
                 tensor.record_stream(side)
             if project_second:
-                if dy_projection_scales is not None:
-                    dy_projection_scales.record_stream(side)
                 for tensor in q2:
                     tensor.record_stream(side)
             return second, packed, projection, projection_ready
 
-        def enqueue_fc2(after=None, start=0, end=ctx.experts):
-            side = _weight_stream(dy.device)
-            side.wait_event(packed_dy_ready)
-            if after is not None:
-                side.wait_event(after)
-            blockscale_fp8.launch_weight_gradient(
-                *packed_dy, *packed_x[3:], dt2[start:end], packed_x[0][start:end + 1],
-                w2[0].size(0), w2[0].size(1), 128, side,
-            )
-            for tensor in (*packed_dy, *packed_x[3:], dt2, packed_x[0]):
-                tensor.record_stream(side)
-
-        expanded_dy = ()
-        if wire_dy_stage is not None:
-            producer = _dy_wgrad_pack_stream(dy.device)
-            producer.wait_stream(main)
-            producer.wait_event(events[1])
-            inputs = (
-                incoming[0], incoming[1], saved[6], saved[width + 6],
-                *receive_offsets, saved[3], saved[width + 3], dy_panel_scale, packed_x[0],
-            )
-            with torch.cuda.stream(producer):
-                values = blockscale_fp8.extension().prepack_wire_dy(
-                    *inputs, expand_second=wire_dy_stage == "fused_second",
-                    packed_scales=ctx.wgrad_scale_format,
-                )
-                packed_dy, expanded_dy = values[:2], values[2:]
-                packed_dy_ready = producer.record_event()
-            for tensor in inputs:
-                tensor.record_stream(producer)
-            if wire_dy_stage in ("early", "fused_second"):
-                enqueue_fc2()
-                fc2_queued = True
-
-        token_dy_mode = ctx.token_wgrad_prepack or ""
-        split_token_dy = token_dy_mode.startswith("x_dy_split")
-        packed_first_dy = ()
-
-        def pack_token_dy(activations, stream, dependency=None, **kwargs):
-            producer = _dy_wgrad_pack_stream(dy.device)
-            producer.wait_stream(stream)
-            if dependency is not None:
-                producer.wait_event(dependency)
-            inputs = (*activations, saved[3], saved[width + 3], packed_x[0])
-            with torch.cuda.stream(producer):
-                _, *result = blockscale_fp8.extension().prepack_token_wgrad(
-                    *inputs, threads=ctx.token_wgrad_threads,
-                    **blockscale_fp8.token_wgrad_repack_options(), **kwargs,
-                )
-                ready = producer.record_event()
-            for tensor in inputs:
-                if tensor is not None:
-                    tensor.record_stream(producer)
-            return result, ready
-
-        if token_dy_mode.endswith("_lookahead") and lookahead != "project_after_pointwise":
-            raise ValueError("Lookahead dY packing requires projected dY after the first pointwise kernel")
         if lookahead in ("as_ready", "project_early"):
             next_dy, next_dy_ready, next_dh, next_dh_ready = unpack_second_dy()
 
         for i,event in enumerate(events):
             gx,gp,mapping,rows,tiles,z=saved[i*width:i*width+6]
-            if i == 1 and expanded_dy:
-                main.wait_event(packed_dy_ready)
-                routed_dy = dy.new_empty((0, dy.shape[1]))
-                gy_fp8 = expanded_dy
-                for tensor in gy_fp8:
-                    tensor.record_stream(main)
-            elif i == 1 and lookahead:
+            if i == 1 and lookahead:
                 main.wait_event(next_dy_ready)
                 routed_dy, *gy_fp8 = next_dy
                 for tensor in next_dy:
@@ -1180,30 +873,9 @@ class DirectPipelinedExperts(torch.autograd.Function):
                     routed_dy, *gy_fp8 = unpack_dy(i, mapping)
                 else:
                     routed_dy = ext.compact(incoming[i * size:(i + 1) * size], mapping)
+            gy = routed_dy
             if ctx.compressed_wgrad:
-                gy = routed_dy
                 compressed.extend((*compressed_x[2*i:2*i+2], *gy_fp8))
-                if token_dy_mode in ("x_dy", "x_dy_split") and i == 1:
-                    packed_dy, packed_dy_ready = pack_token_dy(compressed, main, packed=packed_first_dy)
-                if prepack_dy and i == 1 and wire_dy_stage is None:
-                    producer = _dy_wgrad_pack_stream(dy.device)
-                    producer.wait_stream(main)
-                    inputs = (compressed[0], gy_fp8[0], saved[3], rows, dy_panel_scale, packed_x[0])
-                    with torch.cuda.stream(producer):
-                        _, *packed_dy = blockscale_fp8.extension().prepack_shared_dy(
-                            *inputs, packed_scales=ctx.wgrad_scale_format,
-                        )
-                        packed_dy_ready = producer.record_event()
-                    for tensor in inputs:
-                        tensor.record_stream(producer)
-                    if early_fc2_stage == "when_ready":
-                        enqueue_fc2()
-                        fc2_queued = True
-                    elif fc2_split:
-                        enqueue_fc2(end=fc2_split)
-
-            else:
-                gy = poison_tail(routed_dy, rows)
             fp8_pointwise = (ctx.fp8 and ctx.fused_pointwise and z.size(1) <= 2048
                              and os.environ.get("MEGA_MOE_FP8_FUSE_DZ") == "1")
             if fp8_pointwise:
@@ -1212,19 +884,18 @@ class DirectPipelinedExperts(torch.autograd.Function):
                     dh = next_dh
                     dh.record_stream(main)
                 else:
-                    dh = (blockscale_fp8.matmul(gy_fp8, q2, rows, mapping, dy_projection_scales)
-                          if ctx.fp8_unpack and workspace is not None else blockscale_fp8.linear(gy, q2, rows, mapping))
+                    dh = (blockscale_fp8.matmul(gy_fp8, q2, rows)
+                          if ctx.fp8_unpack and workspace is not None else blockscale_fp8.linear(gy, q2, rows))
                     if i == 0 and lookahead == "project_after_dh":
                         next_dy, next_dy_ready, next_dh, next_dh_ready = unpack_second_dy()
                 metadata_output = return_workspace.outgoing[i].view(size, stride) if ctx.fuse_return_metadata else None
                 metadata_inverse = saved[i * width + 6] if ctx.fuse_return_metadata else None
                 dz, dp, recomputed_h, *dz_fp8 = blockscale_fp8.extension().swiglu_backward(
-                    dh, z, gp, rows, compact_swiglu_warps or int(os.environ.get("MEGA_MOE_FP8_POINTWISE_WARP_ROWS", "0")),
+                    dh, z, gp, rows, int(os.environ.get("MEGA_MOE_FP8_POINTWISE_WARP_ROWS", "0")),
                     int(os.environ.get("MEGA_MOE_FP8_POINTWISE_PANEL_LANES", "32")),
-                    write_h=not reuse_h, return_packet=metadata_output, inverse=metadata_inverse, write_dz=not reblock_dz,
+                    return_packet=metadata_output, inverse=metadata_inverse,
                     compact_dp=(probability_workspace.outgoing[i].view(torch.float32).reshape(-1)
                                 if probability_workspace is not None else None),
-                    compact_only=bool(compact_swiglu_warps),
                 )
                 if probability_workspace is not None and (not pair_probability or i == chunks - 1):
                     probability_stream.wait_event(main.record_event())
@@ -1238,13 +909,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                             pos.record_stream(probability_stream)
                             probability_ready = probability_stream.record_event()
                         probability_workspace.reusable = probability_ready
-                if packed_dy and (early_fc2_stage == "after_swiglu" or fc2_split):
-                    enqueue_fc2(main.record_event(), start=fc2_split)
-                    fc2_queued = True
-                if reblock_dz:
-                    compressed_dz.extend(dz_fp8)
-            elif reblock_dz:
-                raise ValueError("Compressed dZ gradients require the native FP8 pointwise kernel")
             elif (
                 not ctx.fp8 and ctx.fused_pointwise and gy.size(1) == 2048 and z.size(1) == 1024
                 and os.environ.get("MEGA_MOE_FUSED_DH") == "1"
@@ -1254,9 +918,9 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 dz, dp, recomputed_h = dh_swiglu(gy, t2, rows, tiles, z, gp)
             else:
                 if ctx.fp8 and ctx.fp8_unpack and workspace is not None:
-                    dh = blockscale_fp8.matmul(gy_fp8, q2, rows, mapping, dy_projection_scales)
+                    dh = blockscale_fp8.matmul(gy_fp8, q2, rows)
                 elif ctx.fp8:
-                    dh = blockscale_fp8.linear(gy, q2, rows, mapping)
+                    dh = blockscale_fp8.linear(gy, q2, rows)
                 else:
                     dh = gemm(gy, b2, rows, tiles, t2, transpose=True)
                 if ctx.fused_pointwise:
@@ -1270,34 +934,12 @@ class DirectPipelinedExperts(torch.autograd.Function):
                      recomputed_h if ctx.fused_pointwise else swiglu_forward(z, weights=gp))
                 segment = (dz, gx, gy, h, rows)
                 segments.append(segment)
-                if i == 0 and ctx.weight_gate and early_fp8_pack:
-                    ready = main.record_event()
-                    side = _weight_stream(dy.device)
-                    side.wait_event(ready)
-                    with torch.cuda.stream(side):
-                        fp8_packed = blockscale_fp8.pack_first(segment, saved[width+3], saved[width].size(0))
-            if i == 0 and split_dz == "pointwise":
-                staged_dz, _, _ = prepack_dz(dz_fp8)
-            dz_pointwise_ready = None
-            if split_dz and i == chunks - 1:
-                if after_dx:
-                    dz_pointwise_ready = main.record_event()
-                else:
-                    staged_dz, staged_dz_ready, dz_parts = prepack_dz(compressed_dz, staged_dz)
             if launch_after_pointwise and i == chunks - 1:
                 ready_wgrad = main.record_event()
-            if i == 0 and split_token_dy:
-                packed_first_dy, _ = pack_token_dy(
-                    (*gy_fp8, None, None), main, second_capacity=saved[width + 5].size(0),
-                )
             if i == 0 and lookahead in ("pointwise", "project_after_pointwise"):
                 next_dy, next_dy_ready, next_dh, next_dh_ready = unpack_second_dy(
                     None if project_second else main.record_event(),
                 )
-                if token_dy_mode.endswith("_lookahead"):
-                    packed_dy, packed_dy_ready = pack_token_dy(
-                        (*gy_fp8, *next_dy[1:]), main, next_dy_ready, packed=packed_first_dy,
-                    )
             if schedule is not None and schedule.delayed_shared_wgrad is not None:
                 schedule.delayed_shared_wgrad.launch(i, chunks, main, pointwise=True)
             dx_producer = main
@@ -1320,15 +962,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 activations = dz_fp8 if fp8_pointwise else blockscale_fp8.extension().rows(dz, rows)
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 inverse = saved[i*width+6] if ctx.reuse_inverse else None
-                if direct_singleton:
-                    inverse = ext.grouped_return_inverse(
-                        mapping, receive_offsets[i], routes_per_peer, token_capacity, packet_stride,
-                    )
-                    output = grouped_workspace.outgoing[i].view(-1, stride)
                 with torch.cuda.stream(dx_producer):
                     outgoing, _ = return_wire(
                         activations, q1, rows, mapping, dp, inverse, output,
-                        prepare_header=not ctx.fuse_return_metadata, expanded_output=direct_singleton,
+                        prepare_header=not ctx.fuse_return_metadata,
                         reserve_sms=reserve_dx_sms if i == chunks - 1 else 0, dense_payload=dense_dx,
                     )
                 if dx_producer is not main:
@@ -1336,8 +973,8 @@ class DirectPipelinedExperts(torch.autograd.Function):
                         if tensor is not None:
                             tensor.record_stream(dx_producer)
             elif ctx.fp8:
-                dx = (blockscale_fp8.matmul(dz_fp8, q1, rows, mapping) if fp8_pointwise
-                      else blockscale_fp8.linear(dz, q1, rows, mapping))
+                dx = (blockscale_fp8.matmul(dz_fp8, q1, rows) if fp8_pointwise
+                      else blockscale_fp8.linear(dz, q1, rows))
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 outgoing = ext.backward_pack(dx, dp, mapping, output)
             elif coalesced:
@@ -1348,42 +985,16 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 outgoing = return_workspace.outgoing.view(chunks * size, stride)
                 inverse = scatter.prepare_coalesced(mapping, dp, outgoing, i, size // ctx.group.size())
                 scatter.scatter(dz,w1[0],t1,rows,tiles,outgoing,inverse,True,get_num_sms(),coalesced=True)
-            elif ctx.fused_return:
+            else:
                 from .fused_return import return_wire
                 outgoing=return_wire(dz,w1[0],t1,rows,tiles,dp,mapping,transpose=True,
                     inverse=saved[i*width+6] if ctx.reuse_inverse else None,
                     output=return_workspace.outgoing[i].view(size, stride)
                     if return_workspace is not None else None)
-            else:
-                dx=gemm(dz,b1,rows,tiles,t1,transpose=True)
-                outgoing=ext.backward_pack(dx,dp,mapping)
-            if dz_pointwise_ready is not None:
-                staged_dz, staged_dz_ready, dz_parts = prepack_dz(compressed_dz, ready=dz_pointwise_ready)
             if i == 0 and lookahead == "project_after_dx":
                 next_dy, next_dy_ready, next_dh, next_dh_ready = unpack_second_dy()
-            if i == 1 and token_dy_mode.endswith("_after_dx"):
-                dx_ready = dx_producer.record_event() if dx_producer is not main else None
-                packed_dy, packed_dy_ready = pack_token_dy(compressed, main, dx_ready, packed=packed_first_dy)
             sends.append(outgoing)
-            if grouped_workspace is not None:
-                local_grouped = grouped_workspace.outgoing[i].view(-1, stride)
-                reduce_stream = comm if reduce_return_on_comm else main
-                if reduce_return_on_comm:
-                    comm.wait_event(dx_producer.record_event())
-                    for tensor in (mapping, receive_offsets[i]):
-                        tensor.record_stream(comm)
-                with torch.cuda.stream(reduce_stream):
-                    ext.aggregate_token_returns(
-                        outgoing, mapping, receive_offsets[i], local_grouped,
-                        routes_per_peer, token_capacity, packet_stride, direct_singleton=direct_singleton,
-                    )
-                packed_ready = reduce_stream.record_event()
-                if not reduce_return_on_comm:
-                    comm.wait_event(packed_ready)
-                done.append(grouped_workspace.exchange_prefix(i, token_counts, stride, comm, pull=True, role="dx"))
-                if i == chunks - 1:
-                    return_workspace.reusable = packed_ready
-            elif not coalesced:
+            if not coalesced:
                 ready=torch.cuda.Event();ready.record(dx_producer)
                 if return_workspace is None:
                     done.append(enqueue(returned[i*size:(i+1)*size],outgoing,ctx.group,comm,ready))
@@ -1396,11 +1007,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                         ))
                     else:
                         done.append(return_workspace.exchange(i, comm))
-            if i == 0 and split_dz == "first_return":
-                staged_dz, _, _ = prepack_dz(dz_fp8)
-            if i == 0 and wire_dy_stage == "first_return":
-                enqueue_fc2(dx_producer.record_event())
-                fc2_queued = True
             schedule = ctx.shared_overlap_schedule
             if schedule is not None and schedule.delayed_shared_wgrad is not None:
                 schedule.delayed_shared_wgrad.launch(i, chunks, dx_producer)
@@ -1469,15 +1075,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
             if ctx.fp8_wgrad:
                 from functools import partial
 
-                panel_scales = () if ctx.x_panel_scale is None else (ctx.x_panel_scale, dy_panel_scale)
                 accumulate = partial(
-                    blockscale_fp8.accumulate, packed=fp8_packed, compressed=compressed,
-                    panel_scales=panel_scales, packed_x=packed_x, combine_ready=combine_ready,
-                    packed_dy=packed_dy, packed_dy_ready=packed_dy_ready, fc2_queued=fc2_queued,
-                    second_projection_first=midpoint_order == "w2-first", compressed_dz=compressed_dz,
-                    staged_dz=(staged_dz[:2], staged_dz_ready) if staged_dz else (),
-                    dz_parts=dz_parts, compact_dz=staged_compact_dz or bool(inline_dz_threads),
-                    inline_dz_threads=inline_dz_threads, bf16_fc2=ctx.bf16_fc2_wgrad,
+                    blockscale_fp8.accumulate, compressed=compressed,
+                    packed_x=packed_x, combine_ready=combine_ready,
+                    second_projection_first=midpoint_order == "w2-first", bf16_fc2=ctx.bf16_fc2_wgrad,
                     dense_bf16_dy=ctx.compressed_wgrad and not ctx.fp8_wire_dy,
                 )
             else:
@@ -1493,10 +1094,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 for segment in segments:
                     for tensor in segment:
                         tensor.record_stream(side)
-                for tensor in (*compressed_dz, dt1, dt2):
+                for tensor in (dt1, dt2):
                     tensor.record_stream(side)
                 if compressed is not None:
-                    for tensor in (*compressed, *panel_scales, *packed_x, *packed_dy):
+                    for tensor in (*compressed, *packed_x):
                         tensor.record_stream(side)
             else:
                 accumulate(segments, dt1, dt2)
@@ -1511,13 +1112,9 @@ class DirectPipelinedExperts(torch.autograd.Function):
             if not early_fused_dp:
                 dp, probability_ready = gather_dp()
             if probability_workspace is not None:
-                if grouped_workspace is not None:
-                    grouped_rows = grouped_workspace.incoming.view(-1, stride)
-                    deferred_input.record_routed(grouped_rows, grouped_pos, grouped_workspace, done[-1])
-                else:
-                    deferred_input.record_routed(
-                        returned, pos, return_workspace, done[-1], local_return=omit_local_dx,
-                    )
+                deferred_input.record_routed(
+                    returned, pos, return_workspace, done[-1], local_return=omit_local_dx,
+                )
                 dp = compact_dp_result
             else:
                 deferred_input.record_routed(returned, pos, return_workspace, probability_ready)
@@ -1541,8 +1138,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
         if schedule is not None and schedule.delayed_shared_wgrad is not None:
             main.wait_event(schedule.delayed_shared_wgrad.ready)
         if workspace is not None:
-            if wire_dy_stage is not None:
-                main.wait_event(packed_dy_ready)
             workspace.reusable.record(main)
         if return_workspace is not None and deferred_input is None:
             if return_workspace.reusable is None:

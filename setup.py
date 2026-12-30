@@ -56,8 +56,8 @@ class BuildPy(build_py):
     def run(self):
         super().run()
         package = Path(self.build_lib) / "transformer_engine/pytorch/_mega_moe_ppu"
-        if (package / "grouped_gemm.py").is_file() and (Path(__file__).parent / "3rdparty/actlize/include").is_dir():
-            source = Path(__file__).parent / "3rdparty/actlize"
+        source = Path(__file__).parent / "3rdparty/actlize"
+        if (package / "grouped_gemm.py").is_file() and (source / "include").is_dir():
             target = package / "csrc/include/actlize"
             for relative in ("include", "tools/util/include"):
                 shutil.copytree(source / relative, target / relative, dirs_exist_ok=True)
@@ -422,10 +422,7 @@ if __name__ == "__main__":
     else:
         install_requires, test_requires = setup_requirements()
         ext_modules = [setup_common_extension()]
-        package_data = {
-            "": ["VERSION.txt"],
-            "transformer_engine.pytorch._mega_moe_ppu": ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/include/LICENSE", "csrc/include/**/*.cuh"],
-        }
+        package_data = {"": ["VERSION.txt"]}
         include_package_data = True
         extras_require = {"test": test_requires}
 

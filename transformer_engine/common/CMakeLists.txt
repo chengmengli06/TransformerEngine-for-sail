@@ -622,7 +622,6 @@ set_property(
   COMPILE_OPTIONS "--generate-code=arch=compute_80a,code=sm_80a;--generate-code=arch=compute_89,code=sm_89;-g0")
 
 target_include_directories(transformer_engine_groupgemm_ppu PRIVATE
-                          ${NCCL_INCLUDE_DIR}
                           ${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}
                           ${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE})
 target_include_directories(transformer_engine_groupgemm_ppu PUBLIC

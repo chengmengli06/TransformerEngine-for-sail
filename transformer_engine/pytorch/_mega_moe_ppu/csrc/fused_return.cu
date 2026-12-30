@@ -85,14 +85,4 @@ std::vector<torch::Tensor> prepare(torch::Tensor mapping,torch::Tensor probabili
  C10_CUDA_KERNEL_LAUNCH_CHECK();return {wire,inverse,ok};
 }
 
-__global__ void row_tiles(const int* rows,int* tiles,int experts,int block_m){
- if(threadIdx.x==0){int total=0;tiles[0]=0;for(int e=0;e<experts;++e){total+=(rows[e+1]-rows[e]+block_m-1)/block_m;tiles[e+1]=total;}}
-}
-torch::Tensor retile(torch::Tensor rows,int64_t block_m){
- check(rows,torch::kInt32);TORCH_CHECK(rows.dim()==1 && rows.numel()>=2 && (block_m==128 || block_m==256),"Invalid scatter row-tile metadata");
- c10::cuda::CUDAGuard guard(rows.device());auto tiles=torch::empty_like(rows);
- row_tiles<<<1,32,0,at::cuda::getCurrentCUDAStream()>>>(rows.data_ptr<int>(),tiles.data_ptr<int>(),rows.numel()-1,block_m);
- C10_CUDA_KERNEL_LAUNCH_CHECK();return tiles;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("prepare",&prepare,pybind11::arg("mapping"),pybind11::arg("probability"),pybind11::arg("rows"),pybind11::arg("hidden"),pybind11::arg("output")=std::nullopt);m.def("prepare_coalesced",&prepare_coalesced);m.def("prepare_cached",&prepare_cached,pybind11::arg("mapping"),pybind11::arg("probability"),pybind11::arg("output")=std::nullopt);m.def("retile",&retile);}
+PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("prepare",&prepare,pybind11::arg("mapping"),pybind11::arg("probability"),pybind11::arg("rows"),pybind11::arg("hidden"),pybind11::arg("output")=std::nullopt);m.def("prepare_coalesced",&prepare_coalesced);m.def("prepare_cached",&prepare_cached,pybind11::arg("mapping"),pybind11::arg("probability"),pybind11::arg("output")=std::nullopt);}

@@ -560,10 +560,10 @@ regression threshold.
 ### Routed expert training with Zero-CTA on PPU
 
 The caller owns the router, auxiliary loss and shared expert. Pass the router's
-global expert IDs and probabilities to the routed expert function. The input
-is BF16 with shape [tokens, hidden]. Each local expert has contiguous BF16
-weights with FP32 main gradient buffers, FC1 [2I, H] and FC2 [H, I]. Use the
-same two-chunk capacity and precision schedule on all ranks.
+global expert IDs and probabilities for 1–8 routes per token. The EP8 setup
+uses BF16 tokens [T, 2048] and contiguous, trainable BF16 expert weights
+FC1 [1024, 2048] and FC2 [2048, 512] with FP32 main gradient buffers.
+Use the same two-chunk capacity and precision schedule on all ranks.
 
 ```python
 from transformer_engine.pytorch.mega_moe import zero_cta_mega_moe, close_zero_cta_workspaces
@@ -578,68 +578,14 @@ output.backward(dy)
 close_zero_cta_workspaces()
 ```
 
-The native training path uses the PPU runtime's PCCL exchange libraries,
-the TurboX SwiGLU backend and the PPU SDK compiler. Zero-CTA builds BF16 projections and
-weight gradients with the TE grouped RTC overlay. Segments share one register
-fragment until the final gradient store. The FP8 path uses the Actlize
-block-scale collective. The previous port drained the pipeline after
-each 128-column tile in the large FP8 FC2 projection. For N=2048, K=512
-and at least 1,024 rows of capacity per expert, the CUTLASS path now
-uses 64×128×128 tiles and 32×64 warps. It keeps two shared-memory stages
-across four adjacent output tiles, as in the original implementation.
-The isolated scatter replay matched the original output bit for bit. The wheel includes the overlay and Actlize
-headers. The former bundled DeepGEMM kernels have been removed. FP8 uses one scale per token
-and 128 channels, with 128×128 blocks for expert weights. Both UE8M0 and
-BF16 token scales are supported.
-
-### Zero-CTA training checks
-
-The EP8 fixture runs 16,384 tokens per rank with 32 local experts and two
-routing chunks. It saves FC1 activations. Each schedule runs five warmups
-and four repeats of 20 paired steps. The total includes routing, packing,
-communication, shared experts, forward and backward. The FP8 schedules use
-FP8 FC1 and BF16 FC2 weight gradients.
-
-The incremental JIT replay reused the existing native bindings. Two
-launches contributed 160 observations per schedule. Each observation
-uses the maximum time over eight ranks and excludes the optimizer.
-
-| Default schedule | Forward (ms) | Backward (ms) | Step (ms) | Original warm step (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| BF16 | 6.80489 | 8.37090 | 15.17445 | 15.17364 |
-| FP8 with UE8M0 scales | 6.23355 | 8.40492 | 14.64165 | 14.65061 |
-| FP8 with BF16 scales | 6.22465 | 8.40099 | 14.62833 | 14.64461 |
-
-All nine schedules passed the numerical checks. Across 27 device
-medians and nine wall-time medians, the largest slowdown was BF16
-forward at 0.825% against the historical run and 0.706% against the
-two pooled reference launches. Step medians are measured independently.
-
-With late FP8 packing on a third stream, packing could start after
-the final return transfer had already finished. The late path now
-packs on the FC2 stream while the communication stream returns the
-last chunk. Packing scheduled earlier after FC1 keeps its own stream.
-
-In the packed BF16 projection, scanning the expert offsets on each tile
-added dependent loads. For up to 32 local experts the warp now holds
-the row and tile bounds and expert weight addresses in registers. A
-ballot counts completed experts, including empty ones. The selected
-lane broadcasts its weight address so each tile avoids a dependent
-load. Larger groups retain the table scan.
-The projection also passes its known width and reduction depth to
-`NvteNativeGrouped`. The previous binding left both parameters at zero,
-so the kernel handled those dimensions at runtime. In the isolated
-32-expert replay against the original kernels, FC1 and FC2 returned
-identical BF16 values. Across three paired trials FC1 was 0.93–1.02%
-faster and FC2 was 1.04–1.42% faster.
-
-The three-stage projections separate steady loads from the two loads
-that can cross an expert boundary. Two-stage FC2 keeps one transfer in
-flight. The weight gradient accumulates both chunks in FP32 before a
-single store. The adapter tests cover changing device offsets, short and
-empty experts, single-row tails and both return layouts.
-
-All 18 adapter tests passed with the candidate sources and native
-wheel bindings. In a separate experiment with FP8 FC2 weight gradients,
-two controls qualified but six overlapping schedules failed the expert
-gradient check. The table covers the production mixed-precision path.
+Install TurboX and point `MEGA_MOE_PCCL_ZERO_CTA_LIB` to the external
+PCCL bridge exporting `zero_cta_*`. Live dispatch also needs
+`MEGA_MOE_LIVE_DISPATCH_LIB` pointing to the `live_dispatch_*` bridge.
+Set `MEGA_MOE_PCCL_ZERO_CTA=1`, `MEGA_MOE_FUSED_RETURN=1` and a positive
+`MEGA_MOE_COMPACT_TOKEN_CAPACITY` per peer per chunk on all ranks.
+BF16 uses TE's grouped RTC overlay. FP8 (`MEGA_MOE_FP8_BLOCK_SIZE=128`
+and `MEGA_MOE_SEGMENTED_WGRAD=1`) uses Actlize
+with independent scales per token and 128 channels, and 128×128 weight
+blocks. Set `MEGA_MOE_FP8_TOKEN_SCALE_FORMAT` to `ue8m0` or `bf16` with
+the fused packet encoders. The EP8 training replay uses FP8 FC1 and BF16
+FC2 weight gradients. Shared activation scales are unsupported.

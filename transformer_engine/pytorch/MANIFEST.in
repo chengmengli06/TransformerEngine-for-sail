@@ -1,5 +1,3 @@
 recursive-include build_tools *.*
 recursive-include common_headers *.*
 recursive-include csrc *.*
-
-recursive-include _mega_moe_ppu/csrc *.cu *.cuh *.h

@@ -87,7 +87,6 @@ def test_zero_cta_grouped_experts_without_deep_gemm(monkeypatch):
     import sys
 
     from transformer_engine.pytorch._mega_moe_ppu import grouped_gemm as gemm
-    from transformer_engine.pytorch._mega_moe_ppu import occupancy
 
     if not Path("/usr/local/PPU_SDK/bin/hgcc").exists():
         pytest.skip("Requires the PPU1.5 SDK")
@@ -107,7 +106,7 @@ def test_zero_cta_grouped_experts_without_deep_gemm(monkeypatch):
     dy = bf16(512, 1024)
     for transpose in (False, True):
         a, y = (dy, torch.empty_like(x)) if transpose else (x, torch.empty_like(dy))
-        config = occupancy.gemm_config(y.size(1), a.size(1), transpose)
+        config = gemm.gemm_config(y.size(1), a.size(1))
         gemm.grouped_bf16(a, y, rows, tiles, pointers(w), transpose, **config)
         expected = torch.cat([v @ (u if transpose else u.T) for v, u in zip(a.split(splits), w)])
         torch.testing.assert_close(y, expected, atol=0.02, rtol=0.02)
@@ -187,6 +186,26 @@ def test_zero_cta_bf16_expert_lookup(groups, monkeypatch):
     gemm.grouped_bf16(x, out, rows, tiles, ptr, False, 256, 256, 3)
     expected = values.flip(0).repeat_interleave(counts) * 2048
     assert torch.equal(out, expected[:, None].expand_as(out))
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+@pytest.mark.parametrize("scale_format", ["ue8m0", "bf16"])
+def test_zero_cta_fp8_token_packets(scale_format, monkeypatch):
+    """Two tokens sharing a packet keep independent scales through dY receive."""
+    from transformer_engine.pytorch._mega_moe_ppu import blockscale_fp8, zero_cta_route
+
+    monkeypatch.setenv("MEGA_MOE_FP8_TOKEN_SCALE_FORMAT", scale_format)
+    x = torch.tensor([1, 32], device="cuda", dtype=torch.bfloat16)[:, None].expand(2, 2048).contiguous()
+    width = 2048 + 16 * (1 if scale_format == "ue8m0" else 2)
+    wire = torch.empty((1, 1, 2 * width), device="cuda", dtype=torch.uint8)
+    offsets = torch.tensor([0, width // 2], device="cuda", dtype=torch.int32)
+    mapping = torch.arange(2, device="cuda", dtype=torch.int32)
+    blockscale_fp8.extension().encode_wire_into_packets(x, offsets[:, None], wire, 8, -1)
+    restored, _, scales = zero_cta_route.extension().unpack_compact_dy_fp8(
+        wire[0], offsets, mapping, 2048, True, True, True
+    )
+    torch.testing.assert_close(restored, x, rtol=0.01, atol=0)
+    assert (scales[1] > scales[0]).all()
 
 
 @pytest.mark.parametrize("bf16_scales", [False, True], ids=["ue8m0", "bf16"])
@@ -269,7 +288,7 @@ def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
 @pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
 def test_zero_cta_staged_expert_epilogues():
     """Exercise short, empty and multi-tile experts through the native epilogues."""
-    from transformer_engine.pytorch._mega_moe_ppu import fused_dh, fused_return, grouped_gemm
+    from transformer_engine.pytorch._mega_moe_ppu import fused_dh, fused_return
     from transformer_engine.pytorch._mega_moe_ppu.pipelined import gemm
 
     def sample(*shape):

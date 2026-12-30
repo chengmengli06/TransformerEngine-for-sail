@@ -3,8 +3,6 @@ import os
 from functools import lru_cache
 from pathlib import Path
 import torch
-from collections import Counter
-CALLS=Counter()
 
 @lru_cache(None)
 def extension():
@@ -18,17 +16,11 @@ class ScatterExtension:
         self.prepare=layout.prepare
         self.prepare_cached=layout.prepare_cached
         self.prepare_coalesced=layout.prepare_coalesced
-        self.retile=layout.retile
-        self.kernels={}
 
-    def kernel(self,transpose,config=None,dense_payload=False):
-        config=tuple(config) if config is not None else ((256,3,1,0,0) if transpose else (128,2,2,0,0))
-        if len(config)==5:config=(256,)+config
-        if len(config)!=6:raise ValueError('Expected BM, BN, stages, CTAs/CU, overlap, full producer')
-        bm,bn,st,ctas,overlap,fullpro=config
-        if bm not in (128,256) or bn not in (64,128,256) or st not in (2,3,4) or ctas not in (1,2) or overlap not in (0,1) or fullpro not in (0,1):raise ValueError('Unsupported scatter launch configuration')
-        key=(transpose,config,dense_payload)
-        if key in self.kernels:return self.kernels[key]
+    @lru_cache(None)
+    def kernel(self, transpose, dense_payload):
+        bm = 256
+        bn, st, ctas = (256, 3, 1) if transpose else (128, 2, 2)
         from . import grouped_gemm as compiler
         k=1024 if transpose else 512
         header_bytes = 0 if dense_payload else 16
@@ -46,11 +38,10 @@ extern "C" void launch(void* x,void* table,void* rows,void* tiles,void* wire,voi
 }}
 '''
         args=(('x',torch.bfloat16),('table',torch.int64),('rows',torch.int32),('tiles',torch.int32),('wire',torch.uint8),('inverse',torch.int32),('g',int),('sms',int),('stream',torch.cuda.Stream))
-        kernel=compiler.build(('mega_scatter_dx' if transpose else 'mega_scatter_down')+('_dense' if dense_payload else '')+'_'+'_'.join(map(str,config)),args,code)
-        self.kernels[key]=kernel
-        return kernel
+        name = "mega_scatter_dx" if transpose else "mega_scatter_down"
+        return compiler.build(name, args, code)
 
-    def scatter(self,x,weight,table,rows,tiles,wire,inverse,transpose,sms,config=None,coalesced=False,dense_payload=False):
+    def scatter(self,x,weight,table,rows,tiles,wire,inverse,transpose,sms,coalesced=False,dense_payload=False):
         tensors=(x,weight,table,rows,tiles,wire,inverse)
         dtypes=(torch.bfloat16,torch.bfloat16,torch.int64,torch.int32,torch.int32,torch.uint8,torch.int32)
         if any(not t.is_cuda or not t.is_contiguous() or t.dtype!=d or t.device!=x.device for t,d in zip(tensors,dtypes)):
@@ -65,9 +56,9 @@ extern "C" void launch(void* x,void* table,void* rows,void* tiles,void* wire,voi
         if os.environ.get('HGGC_WARM_UP'):raise RuntimeError('Scatter verification requires actual kernel execution')
         if not x.shape[0]:return
         with torch.cuda.device(x.device):
-            actual_tiles=self.retile(rows,int(config[0])) if config is not None and len(config)==6 and int(config[0])!=256 else tiles
-            result=self.kernel(transpose,config,dense_payload)(x,table,rows,actual_tiles,wire,inverse,table.numel(),int(sms),torch.cuda.current_stream())
-        if result:raise RuntimeError(f'Native scatter launch failed: {result}')
+            self.kernel(transpose, dense_payload)(
+                x, table, rows, tiles, wire, inverse, table.numel(), int(sms), torch.cuda.current_stream()
+            )
 
 
 def return_wire(x,weight,table,rows,tiles,probability,mapping,transpose=False,inverse=None,return_inverse=False,output=None):
@@ -83,5 +74,4 @@ def return_wire(x,weight,table,rows,tiles,probability,mapping,transpose=False,in
         # This exact map/inverse pair was validated in forward and saved by autograd.
         wire=ext.prepare_cached(mapping,probability,output)
     ext.scatter(x,weight,table,rows,tiles,wire,inverse,transpose,get_num_sms())
-    CALLS['dx' if transpose else 'down']+=1
     return (wire,inverse) if return_inverse else wire

@@ -88,17 +88,6 @@ def _live_dispatch_call(name, *args):
         raise RuntimeError(f"PCCL live dispatch {name}: {message} ({result})")
 
 
-@lru_cache(None)
-def _load_panel_scales():
-    lib = _load_live_dispatch()
-    for suffix in ("", "_ue8m0", "_bf16"):
-        function = getattr(lib, f"live_dispatch_panel_scales{suffix}", None)
-        if function is not None:
-            function.argtypes = [ct.c_void_p] * 4 + [ct.c_int, ct.c_void_p]
-            function.restype = ct.c_int
-    return lib
-
-
 class _CudaBuffer:
     def __init__(self, pointer, shape):
         self.__cuda_array_interface__ = dict(
@@ -322,11 +311,6 @@ class Workspace:
     def close(self, collective=False):
         if not self.comm and not self.buffers:
             return
-        diagnostic = os.environ.get("MOE_DIAGNOSTIC_TEARDOWN") == "1"
-
-        def phase(name):
-            if diagnostic:
-                print(f"PCCL teardown rank={self.group.rank()} phase={name}", flush=True)
 
         def drain():
             torch.cuda.synchronize(self.device)
@@ -336,12 +320,10 @@ class Workspace:
 
         drain()
         if self.live_dispatch:
-            phase("device-destroy")
             _live_dispatch_call("destroy", self.live_dispatch)
             self.live_dispatch = ct.c_void_p()
             drain()
         while self.windows:
-            phase(f"unregister-{len(self.windows)}")
             _call("unregister", self.comm, self.windows[-1])
             self.windows.pop()
         self.outgoing = self.incoming = self.signal_buffer = None
@@ -351,7 +333,6 @@ class Workspace:
         if self.comm:
             drain()
             if collective and not getattr(self, "_finalized", False):
-                phase("finalize")
                 lib = _load()
                 finalize = lib.pcclCommFinalize
                 finalize.argtypes = [ct.c_void_p]
@@ -361,16 +342,13 @@ class Workspace:
                     raise RuntimeError(f"PCCL finalize failed ({code})")
                 self._finalized = True
                 drain()
-            phase("destroy")
             _call("destroy", self.comm)
             self.comm = ct.c_void_p()
             # All peers must finish destroying their mappings before any free.
             drain()
         while self.buffers:
-            phase(f"free-{len(self.buffers)}")
             _call("free", self.buffers[-1])
             self.buffers.pop()
-        phase("released")
         drain()
 
 
@@ -388,33 +366,6 @@ def get_workspace(group, device, shape, main):
     return workspace
 
 
-def reduce_panel_scales(maxima, group, power_of_two=False, bf16=False):
-    panels = maxima.numel()
-    if maxima.dtype != torch.float32 or maxima.dim() != 1 or not maxima.is_cuda or not maxima.is_contiguous():
-        raise ValueError("Expected a contiguous device vector of FP32 panel maxima")
-    if not 1 <= panels <= 32:
-        raise ValueError("PCCL panel reduction supports 1 to 32 panels")
-    main = torch.cuda.current_stream(maxima.device)
-    workspace = get_workspace(group, maxima.device, (1, group.size(), panels * 4), main)
-    workspace._prepare_live_dispatch()
-    lib = _load_panel_scales()
-    if power_of_two and bf16:
-        raise ValueError("Choose one scale rounding format")
-    requested = "panel_scales_bf16" if bf16 else "panel_scales_ue8m0" if power_of_two else "panel_scales"
-    fused = hasattr(lib, f"live_dispatch_{requested}")
-    entry = requested if fused else "panel_scales"
-    _live_dispatch_call(
-        entry, workspace.live_dispatch, workspace.windows[0], maxima.data_ptr(),
-        workspace.outgoing.data_ptr(), panels, main.cuda_stream,
-    )
-    workspace.reusable = main.record_event(workspace.reusable)
-    if power_of_two and not fused:
-        from .blockscale_fp8 import extension
-
-        extension().round_shared_scales_ue8m0(maxima)
-    return maxima.to(torch.bfloat16).float() if bf16 and not fused else maxima
-
-
 def close_workspaces():
     workspaces = list(_WORKSPACES.items())
     groups = {(workspace.group, workspace.device) for _, workspace in workspaces}
@@ -422,11 +373,6 @@ def close_workspaces():
     for group, device in sorted(groups, key=lambda item: tuple(dist.get_process_group_ranks(item[0]))):
         torch.cuda.synchronize(device)
         dist.barrier(group=group, device_ids=[device.index])
-    diagnostic = os.environ.get("MOE_DIAGNOSTIC_TEARDOWN") == "1"
-    for (_, _, shape), workspace in reversed(workspaces):
-        if diagnostic:
-            print(f"PCCL workspace close rank={workspace.group.rank()} shape={shape}", flush=True)
+    for _, workspace in reversed(workspaces):
         workspace.close(collective=True)
-        if diagnostic:
-            print(f"PCCL workspace closed rank={workspace.group.rank()} shape={shape}", flush=True)
     _WORKSPACES.clear()

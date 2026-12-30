@@ -1,7 +1,11 @@
 #include "fp8_quantize.cuh"
 #pragma once
 
-#include "contiguous_packet.h"
+// Right-align the header before the first token. The leading padding
+// aligns token rows and the backward packet stride without transmitting it.
+constexpr int kContiguousPacketAlignment = 512;
+constexpr int kContiguousHeaderBytes = 16;
+constexpr int kContiguousHeaderOffset = kContiguousPacketAlignment - kContiguousHeaderBytes;
 
 // Each peer packet has a BF16 token pool followed by the per-route metadata.
 // Returns retain the original per-route slots. Compact dY reuses token offsets.
@@ -342,7 +346,7 @@ template <bool Contiguous, bool Fp8, bool WireFp8 = false, bool Materialize = tr
 __global__ void expand_compact_tokens(
     const uint8_t* wire, int* mapping, const int* rows, BF* x, float* p,
     int route_rows, int routes_per_peer, int hidden, int token_bytes, int peer_bytes,
-    int* dy_offsets, int dy_chunk, int* final_map, uint8_t* q, float* scales, int scale_stride, int dy_peer_stride, const float* wire_scales, const int* peer_starts, int peer_buckets, int* return_inverse, uint8_t* forward_return, int format) {
+    int* dy_offsets, int dy_chunk, int* final_map, uint8_t* q, float* scales, int scale_stride, int dy_peer_stride, const int* peer_starts, int peer_buckets, int* return_inverse, uint8_t* forward_return, int format) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int lane = threadIdx.x % 32;
     if (row >= route_rows) return;
@@ -353,7 +357,7 @@ __global__ void expand_compact_tokens(
     }
     const auto* packet = wire + int64_t(row / routes_per_peer) * peer_bytes;
     const auto* payload = packet;
-    const int row_bytes = WireFp8 ? hidden + (wire_scales ? 0 : hidden / 128 * fp8_blockscale::scale_bytes(format)) : hidden * 2;
+    const int row_bytes = WireFp8 ? hidden + (hidden / 128 * fp8_blockscale::scale_bytes(format)) : hidden * 2;
     int metadata_offset = token_bytes;
     if constexpr (Contiguous) {
         payload += kContiguousPacketAlignment;
@@ -381,13 +385,13 @@ __global__ void expand_compact_tokens(
         const auto* source = payload + int64_t(route.token) * row_bytes;
         if constexpr (!Materialize) {
             fp8_blockscale::copy_wire_row(source, q + int64_t(dst) * hidden,
-                                         scales ? scales + dst : nullptr, scale_stride, hidden, lane, wire_scales, format);
+                                         scales ? scales + dst : nullptr, scale_stride, hidden, lane, format);
         } else {
             BF* dest = x + int64_t(dst) * hidden;
             for (int tile = 0; tile < hidden / 128; ++tile)
                 fp8_blockscale::decode_wire_tile(
                     source, dest, q + int64_t(dst) * hidden,
-                    scales + int64_t(tile) * scale_stride + dst, hidden, tile, lane, wire_scales, format);
+                    scales + int64_t(tile) * scale_stride + dst, hidden, tile, lane, format);
         }
         if (lane == 0) final_map[row] = dst;
     } else if constexpr (Fp8) {
@@ -408,13 +412,13 @@ __global__ void expand_compact_tokens(
 }
 
 void pack_live_tokens(torch::Tensor x, torch::Tensor offsets, torch::Tensor counts,
-    torch::Tensor wire, int64_t tokens_per_peer, std::optional<torch::Tensor> staged_routes, int64_t fp8_lanes = 0, std::optional<torch::Tensor> panel_scales = std::nullopt, bool omit_scales = false);
+    torch::Tensor wire, int64_t tokens_per_peer, std::optional<torch::Tensor> staged_routes, int64_t fp8_lanes = 0);
 
 std::vector<torch::Tensor> pack_compact(
     torch::Tensor x, torch::Tensor ids, torch::Tensor p, int64_t experts,
     int64_t peers, int64_t routes_per_peer, int64_t tokens_per_peer,
     std::optional<torch::Tensor> output, bool save_dy_offsets, int64_t chunks, bool coalesced_dy, bool live_only, bool plan_only, bool fused_host, bool contiguous, bool block_plan, std::optional<torch::Tensor> host_counts,
-    int64_t count_stream, int64_t plan_ready, int64_t count_ready, int64_t fp8_lanes, std::optional<torch::Tensor> panel_scales, bool omit_scales) {
+    int64_t count_stream, int64_t plan_ready, int64_t count_ready, int64_t fp8_lanes) {
     tensor(x, torch::kBFloat16);
     tensor(ids, torch::kInt64);
     tensor(p, torch::kFloat32);
@@ -442,17 +446,11 @@ std::vector<torch::Tensor> pack_compact(
     }
     TORCH_CHECK(!fp8_lanes || (fp8_lanes == 8 && host_counts && x.size(1) % 512 == 0),
                 "Fused forward FP8 packing requires eight lanes and native count readback");
-    if (panel_scales) {
-        tensor(*panel_scales, torch::kFloat32);
-        TORCH_CHECK(fp8_lanes && panel_scales->numel() == x.size(1) / 128 &&
-                    panel_scales->device() == x.device(), "Invalid shared forward FP8 scales");
-    }
-    TORCH_CHECK(!omit_scales || panel_scales, "Compact wire requires shared panel scales");
     const int format = fp8_lanes ? fp8_blockscale::token_scale_format() : 0;
-    TORCH_CHECK(!format || (!panel_scales && !omit_scales && x.size(1) % 2048 == 0),
+    TORCH_CHECK(!format || (x.size(1) % 2048 == 0),
                 "Packed per-token scales require aligned rows");
     const int scale_bytes = fp8_blockscale::scale_bytes(format);
-    const int wire_width = fp8_lanes ? (x.size(1) + (omit_scales ? 0 : x.size(1) / 128 * scale_bytes)) / 2 : x.size(1);
+    const int wire_width = fp8_lanes ? (x.size(1) + (x.size(1) / 128 * scale_bytes)) / 2 : x.size(1);
     const bool contiguous_counts = plan_only || fused_host;
     torch::Tensor all_counts, offsets;
     if (plan_only) {
@@ -516,7 +514,7 @@ std::vector<torch::Tensor> pack_compact(
         C10_CUDA_CHECK(cudaMemcpyAsync(host_counts->data_ptr<int>(), all_counts.data_ptr<int>(),
                                       all_counts.nbytes(), cudaMemcpyDeviceToHost, read_stream));
         C10_CUDA_CHECK(cudaEventRecord(ready, read_stream));
-        pack_live_tokens(x, offsets, all_counts, wire, tokens_per_peer, staged_routes, fp8_lanes, panel_scales, omit_scales);
+        pack_live_tokens(x, offsets, all_counts, wire, tokens_per_peer, staged_routes, fp8_lanes);
     } else if (contiguous && fused_host) {
         const dim3 packet_tiles(chunks * peers, (routes_per_peer + kRoutesPerFinalizeBlock - 1) / kRoutesPerFinalizeBlock);
         finalize_contiguous_packets<<<packet_tiles, 128, 0, stream>>>(
@@ -541,7 +539,7 @@ std::vector<torch::Tensor> pack_compact(
 }
 
 void pack_live_tokens(torch::Tensor x, torch::Tensor offsets, torch::Tensor counts,
-    torch::Tensor wire, int64_t tokens_per_peer, std::optional<torch::Tensor> staged_routes, int64_t fp8_lanes, std::optional<torch::Tensor> panel_scales, bool omit_scales) {
+    torch::Tensor wire, int64_t tokens_per_peer, std::optional<torch::Tensor> staged_routes, int64_t fp8_lanes) {
     tensor(x, torch::kBFloat16);
     tensor(offsets, torch::kInt32);
     tensor(counts, torch::kInt32);
@@ -557,17 +555,11 @@ void pack_live_tokens(torch::Tensor x, torch::Tensor offsets, torch::Tensor coun
     const bool contiguous = staged_routes.has_value();
     TORCH_CHECK(!fp8_lanes || (contiguous && fp8_lanes == 8 && x.size(1) % 512 == 0
                 && wire.numel() / 2 <= INT_MAX), "Invalid fused FP8 forward payload");
-    if (panel_scales) {
-        tensor(*panel_scales, torch::kFloat32);
-        TORCH_CHECK(fp8_lanes && panel_scales->numel() == x.size(1) / 128 &&
-                    panel_scales->device() == x.device(), "Invalid shared forward FP8 scales");
-    }
-    TORCH_CHECK(!omit_scales || panel_scales, "Compact wire requires shared panel scales");
     const int format = fp8_lanes ? fp8_blockscale::token_scale_format() : 0;
-    TORCH_CHECK(!format || (!panel_scales && !omit_scales && x.size(1) % 2048 == 0),
+    TORCH_CHECK(!format || (x.size(1) % 2048 == 0),
                 "Packed per-token scales require aligned rows");
     const int scale_bytes = fp8_blockscale::scale_bytes(format);
-    const int wire_width = fp8_lanes ? (x.size(1) + (omit_scales ? 0 : x.size(1) / 128 * scale_bytes)) / 2 : x.size(1);
+    const int wire_width = fp8_lanes ? (x.size(1) + (x.size(1) / 128 * scale_bytes)) / 2 : x.size(1);
     if (contiguous) {
         tensor(*staged_routes, torch::kInt32);
         const auto& staged = *staged_routes;
@@ -593,24 +585,10 @@ void pack_live_tokens(torch::Tensor x, torch::Tensor offsets, torch::Tensor coun
     if (fp8_lanes) {
         const int64_t groups = x.size(0) * (x.size(1) / 128);
         if (groups > 0) {
-            const auto launch = [&](auto shared, auto omit, auto packed) {
-                fp8_blockscale::encode_and_scatter_wire<8, decltype(shared)::value, decltype(omit)::value, decltype(packed)::value>
-                    <<<(groups + 15) / 16, 128, 0, stream>>>(
-                    x.data_ptr<BF>(), offsets.data_ptr<int>(), wire.data_ptr<uint8_t>(),
-                    x.size(0), x.size(1), offsets.size(1), 0, wire.numel() / 2,
-                    panel_scales ? panel_scales->data_ptr<float>() : nullptr, format);
-            };
-            const char* packed = std::getenv("MEGA_MOE_FP8_WGRAD_UE8M0");
-            const bool power_of_two = panel_scales && packed && std::strcmp(packed, "1") == 0;
-            if (power_of_two && omit_scales)
-                launch(std::true_type{}, std::true_type{}, std::true_type{});
-            else if (power_of_two)
-                launch(std::true_type{}, std::false_type{}, std::true_type{});
-            else if (omit_scales)
-                launch(std::true_type{}, std::true_type{}, std::false_type{});
-            else if (panel_scales)
-                launch(std::true_type{}, std::false_type{}, std::false_type{});
-            else launch(std::false_type{}, std::false_type{}, std::false_type{});
+            fp8_blockscale::encode_and_scatter_wire<8>
+                <<<(groups + 15) / 16, 128, 0, stream>>>(
+                x.data_ptr<BF>(), offsets.data_ptr<int>(), wire.data_ptr<uint8_t>(),
+                x.size(0), x.size(1), offsets.size(1), 0, wire.numel() / 2, format);
         }
     } else if (contiguous) launch_materialize(std::true_type{});
     else launch_materialize(std::false_type{});
@@ -619,7 +597,7 @@ void pack_live_tokens(torch::Tensor x, torch::Tensor offsets, torch::Tensor coun
 
 std::vector<torch::Tensor> unpack_compact(
     torch::Tensor wire, int64_t hidden, int64_t experts,
-    int64_t routes_per_peer, int64_t tokens_per_peer, bool save_dy_offsets, int64_t dy_chunk, bool live_only, bool contiguous, bool fp8, bool wire_fp8, int dy_peer_stride, bool materialize_bf16, std::optional<torch::Tensor> wire_scales, bool group_source_peer, bool broadcast_scales, std::optional<torch::Tensor> forward_return) {
+    int64_t routes_per_peer, int64_t tokens_per_peer, bool save_dy_offsets, int64_t dy_chunk, bool live_only, bool contiguous, bool fp8, bool wire_fp8, int dy_peer_stride, bool materialize_bf16, bool group_source_peer, std::optional<torch::Tensor> forward_return) {
     tensor(wire, torch::kUInt8);
     TORCH_CHECK(wire.dim() == 2 && wire.size(0) > 0 && hidden > 0 && hidden % 8 == 0 &&
                 experts > 0 && routes_per_peer > 0 && tokens_per_peer > 0,
@@ -627,18 +605,11 @@ std::vector<torch::Tensor> unpack_compact(
     TORCH_CHECK(!fp8 || hidden % 128 == 0, "FP8 compact receive requires 128-column blocks");
     TORCH_CHECK(!wire_fp8 || (fp8 && contiguous && dy_peer_stride > 0), "FP8 wire requires contiguous FP8 routing");
     TORCH_CHECK(materialize_bf16 || wire_fp8, "skipping BF16 materialization requires FP8 wire");
-    if (wire_scales) {
-        tensor(*wire_scales, torch::kFloat32);
-        TORCH_CHECK(wire_fp8 && wire_scales->device() == wire.device() &&
-                    wire_scales->numel() == hidden / 128, "Invalid compact X receive scales");
-    }
     const int format = fp8 ? fp8_blockscale::token_scale_format() : 0;
-    const int token_width = wire_fp8 ? hidden + (wire_scales ? 0 : hidden / 128 * fp8_blockscale::scale_bytes(format)) : hidden * 2;
+    const int token_width = wire_fp8 ? hidden + (hidden / 128 * fp8_blockscale::scale_bytes(format)) : hidden * 2;
     int token_bytes = tokens_per_peer * token_width;
     int peer_bytes = token_bytes + routes_per_peer * sizeof(CompactRoute) + (contiguous ? kContiguousPacketAlignment : 0);
     TORCH_CHECK(wire.size(1) == peer_bytes, "Wrong compact packet size");
-    TORCH_CHECK(!broadcast_scales || (wire_scales && fp8 && wire_fp8 && !materialize_bf16),
-                "Broadcast scales require a shared-scale FP8 receive without BF16 materialization");
     c10::cuda::CUDAGuard guard(wire.device());
     int route_rows = wire.size(0) * routes_per_peer;
     auto io = wire.options().dtype(torch::kInt32);
@@ -664,8 +635,7 @@ std::vector<torch::Tensor> unpack_compact(
     const int scale_stride = (route_rows + 3) / 4 * 4;
     if (fp8) {
         q = torch::empty({route_rows, hidden}, wire.options().dtype(torch::kFloat8_e4m3fn));
-        if (!broadcast_scales)
-            scales = torch::empty({hidden / 128, scale_stride}, wire.options().dtype(torch::kFloat32));
+        scales = torch::empty({hidden / 128, scale_stride}, wire.options().dtype(torch::kFloat32));
         final_map = torch::full_like(map, -1);
     }
     auto p = torch::zeros({route_rows}, wire.options().dtype(torch::kFloat32));
@@ -691,8 +661,8 @@ std::vector<torch::Tensor> unpack_compact(
                 materialize_bf16 ? x.data_ptr<BF>() : nullptr,
                 p.data_ptr<float>(), route_rows, routes_per_peer, hidden, token_bytes, peer_bytes,
                 offsets, dy_chunk, final_map.data_ptr<int>(), reinterpret_cast<uint8_t*>(q.data_ptr()),
-                broadcast_scales ? nullptr : scales.data_ptr<float>(), scale_stride, wire_fp8 ? dy_peer_stride : peer_bytes / 2,
-                wire_scales ? wire_scales->data_ptr<float>() : nullptr, peer_starts, peer_buckets,
+                scales.data_ptr<float>(), scale_stride, wire_fp8 ? dy_peer_stride : peer_bytes / 2,
+                peer_starts, peer_buckets,
                 forward_return ? inverse.data_ptr<int>() : nullptr,
                 forward_return ? forward_return->data_ptr<uint8_t>() : nullptr, format);
         };
@@ -705,7 +675,7 @@ std::vector<torch::Tensor> unpack_compact(
             expand_compact_tokens<decltype(layout)::value, false><<<block_x, 128, 0, stream>>>(
                 wire.data_ptr<uint8_t>(), map.data_ptr<int>(), rows.data_ptr<int>(), x.data_ptr<BF>(),
                 p.data_ptr<float>(), route_rows, routes_per_peer, hidden, token_bytes, peer_bytes,
-                offsets, dy_chunk, nullptr, nullptr, nullptr, 0, peer_bytes / 2, nullptr, peer_starts, peer_buckets,
+                offsets, dy_chunk, nullptr, nullptr, nullptr, 0, peer_bytes / 2, peer_starts, peer_buckets,
                 forward_return ? inverse.data_ptr<int>() : nullptr,
                 forward_return ? forward_return->data_ptr<uint8_t>() : nullptr, format);
     };
@@ -717,8 +687,7 @@ std::vector<torch::Tensor> unpack_compact(
     if (forward_return) result.push_back(inverse);
     if (fp8) {
         result.push_back(q);
-        result.push_back(broadcast_scales ? wire_scales->unsqueeze(0).expand({route_rows, hidden / 128}) :
-                                        scales.transpose(0, 1).narrow(0, 0, route_rows));
+        result.push_back(scales.transpose(0, 1).narrow(0, 0, route_rows));
     }
     return result;
 }
@@ -756,7 +725,7 @@ __global__ void pack_destination_gradients(
 
 template <bool Fp8, bool WireFp8 = false, bool Materialize = true, int Panels = 1, int WireLanes = 32, bool StoreFP8 = true>
 __global__ void expand_destination_gradients(
-    const BF* wire, const int* offsets, const int* mapping, BF* dy, int routes, int hidden, uint8_t* q, float* scales, int scale_stride, const float* wire_scales, int format) {
+    const BF* wire, const int* offsets, const int* mapping, BF* dy, int routes, int hidden, uint8_t* q, float* scales, int scale_stride, int format) {
     int route = blockIdx.x * 4 + threadIdx.x / 32;
     if (route >= routes) return;
     int row = mapping[route];
@@ -767,7 +736,7 @@ __global__ void expand_destination_gradients(
         const auto* source = reinterpret_cast<const uint8_t*>(wire + offset);
         if constexpr (!Materialize) {
             fp8_blockscale::copy_wire_row(source, q + int64_t(row) * hidden,
-                                         scales ? scales + row : nullptr, scale_stride, hidden, lane, wire_scales, format);
+                                         scales ? scales + row : nullptr, scale_stride, hidden, lane, format);
         } else {
             const auto output_offset = int64_t(row) * hidden;
             auto* q_row = StoreFP8 ? q + output_offset : nullptr;
@@ -776,14 +745,14 @@ __global__ void expand_destination_gradients(
             if constexpr (WireLanes != 32) {
                 if (reinterpret_cast<uintptr_t>(source) % alignof(uint4) == 0) {
                     fp8_blockscale::decode_packed_wire_row<WireLanes, StoreFP8>(
-                        source, dest, q_row, scale_row, scale_stride, hidden, lane, wire_scales, format);
+                        source, dest, q_row, scale_row, scale_stride, hidden, lane, format);
                     return;
                 }
             }
             for (int tile = 0; tile < hidden / 128; ++tile) {
                 auto* scale = StoreFP8 ? scale_row + int64_t(tile) * scale_stride : nullptr;
                 fp8_blockscale::decode_wire_tile<StoreFP8>(
-                    source, dest, q_row, scale, hidden, tile, lane, wire_scales, format);
+                    source, dest, q_row, scale, hidden, tile, lane, format);
             }
         }
     } else if constexpr (Fp8) {
@@ -855,24 +824,17 @@ void pack_compact_dy(torch::Tensor dy, torch::Tensor offsets, torch::Tensor wire
 }
 
 std::vector<torch::Tensor> unpack_compact_dy_impl(
-    torch::Tensor wire, torch::Tensor offsets, torch::Tensor mapping, int64_t hidden, bool fp8, bool wire_fp8, bool materialize_bf16, std::optional<torch::Tensor> wire_scales, bool broadcast_scales) {
+    torch::Tensor wire, torch::Tensor offsets, torch::Tensor mapping, int64_t hidden, bool fp8, bool wire_fp8, bool materialize_bf16) {
     tensor(wire, torch::kUInt8);
     tensor(offsets, torch::kInt32);
     tensor(mapping, torch::kInt32);
     TORCH_CHECK(wire.dim() == 2 && offsets.dim() == 1 && offsets.sizes() == mapping.sizes() &&
                 hidden > 0 && hidden % 8 == 0 && offsets.device() == wire.device() &&
                 mapping.device() == wire.device(), "Invalid compact dY receive");
-    TORCH_CHECK(!broadcast_scales || (wire_scales && fp8 && wire_fp8 && !materialize_bf16),
-                "Broadcast scales require a shared-scale FP8 dY receive without BF16 materialization");
     c10::cuda::CUDAGuard guard(wire.device());
     int routes = offsets.numel();
     const int format = (fp8 || wire_fp8) ? fp8_blockscale::token_scale_format() : 0;
     TORCH_CHECK(materialize_bf16 || (fp8 && wire_fp8), "skipping BF16 dY materialization requires FP8 wire");
-    if (wire_scales) {
-        tensor(*wire_scales, torch::kFloat32);
-        TORCH_CHECK(wire_fp8 && wire_scales->device() == wire.device() &&
-                    wire_scales->numel() == hidden / 128, "Invalid compact dY receive scales");
-    }
     auto dy = torch::empty({materialize_bf16 ? routes : 0, hidden}, wire.options().dtype(torch::kBFloat16));
     std::vector<torch::Tensor> result{dy};
     const auto stream = at::cuda::getCurrentCUDAStream();
@@ -881,9 +843,7 @@ std::vector<torch::Tensor> unpack_compact_dy_impl(
         TORCH_CHECK(hidden % 128 == 0, "FP8 dY receive requires 128-column blocks");
         const int stride = (routes + 3) / 4 * 4;
         auto q = torch::empty({routes, hidden}, wire.options().dtype(torch::kFloat8_e4m3fn));
-        torch::Tensor scales;
-        if (!broadcast_scales)
-            scales = torch::empty({hidden / 128, stride}, wire.options().dtype(torch::kFloat32));
+        auto scales = torch::empty({hidden / 128, stride}, wire.options().dtype(torch::kFloat32));
         if (routes) {
             const auto expand_fp8 = [&](auto compressed, auto materialize, auto panel_count, auto wire_lanes) {
                 constexpr int panels = decltype(panel_count)::value;
@@ -892,8 +852,8 @@ std::vector<torch::Tensor> unpack_compact_dy_impl(
                     <<<dim3((routes + 3) / 4, panel_groups), 128, 0, stream>>>(
                     input, offsets.data_ptr<int>(), mapping.data_ptr<int>(),
                     materialize_bf16 ? dy.data_ptr<BF>() : nullptr, routes, hidden,
-                    reinterpret_cast<uint8_t*>(q.data_ptr()), broadcast_scales ? nullptr : scales.data_ptr<float>(), stride,
-                    wire_scales ? wire_scales->data_ptr<float>() : nullptr, format);
+                    reinterpret_cast<uint8_t*>(q.data_ptr()), scales.data_ptr<float>(), stride,
+                    format);
             };
             using DefaultLanes = std::integral_constant<int, 32>;
             if (wire_fp8 && !materialize_bf16) {
@@ -920,15 +880,14 @@ std::vector<torch::Tensor> unpack_compact_dy_impl(
             }
         }
         result.push_back(q);
-        result.push_back(broadcast_scales ? wire_scales->unsqueeze(0).expand({routes, hidden / 128}) :
-                                        scales.transpose(0, 1).narrow(0, 0, routes));
+        result.push_back(scales.transpose(0, 1).narrow(0, 0, routes));
     } else if (routes && wire_fp8) {
         TORCH_CHECK(hidden % 128 == 0, "Packed dY requires 128-column blocks");
         const auto decode = [&](auto wire_lanes) {
             expand_destination_gradients<true, true, true, 1, decltype(wire_lanes)::value, false>
                 <<<(routes + 3) / 4, 128, 0, stream>>>(
                     input, offsets.data_ptr<int>(), mapping.data_ptr<int>(), dy.data_ptr<BF>(), routes, hidden,
-                    nullptr, nullptr, 0, wire_scales ? wire_scales->data_ptr<float>() : nullptr, format);
+                    nullptr, nullptr, 0, format);
         };
         if (hidden % 2048 == 0 && wire.size(1) % 16 == 0)
             decode(std::integral_constant<int, 8>{});
@@ -937,12 +896,12 @@ std::vector<torch::Tensor> unpack_compact_dy_impl(
     } else if (routes) {
         expand_destination_gradients<false><<<(routes + 3) / 4, 128, 0, stream>>>(
             input, offsets.data_ptr<int>(), mapping.data_ptr<int>(), dy.data_ptr<BF>(), routes, hidden,
-            nullptr, nullptr, 0, nullptr, 0);
+            nullptr, nullptr, 0, 0);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return result;
 }
 
 torch::Tensor unpack_compact_dy(torch::Tensor wire, torch::Tensor offsets, torch::Tensor mapping, int64_t hidden) {
-    return unpack_compact_dy_impl(wire, offsets, mapping, hidden, false, false, true, std::nullopt, false)[0];
+    return unpack_compact_dy_impl(wire, offsets, mapping, hidden, false, false, true)[0];
 }

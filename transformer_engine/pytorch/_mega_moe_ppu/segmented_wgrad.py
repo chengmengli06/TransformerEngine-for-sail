@@ -3,12 +3,10 @@
 Opt-in only. Reduces all routing chunks before one FP32 main_grad store per tile.
 """
 from functools import lru_cache
-from collections import Counter
 import os
 import hashlib
 
 INFO={}
-CALLS=Counter()
 KERNEL_SOURCE=r'''
 using Seg=moe_gemm::WgradKernel<256,256,2>;
 struct Inputs { const int64_t* table; void*const* d1; void*const* d2; int chunks,experts; };
@@ -115,5 +113,4 @@ def accumulate(segments,d1,d2,grid=None,fc2_only=False):
             *inputs, d1, d2, len(segments), d1.numel(), grid, torch.cuda.current_stream(),
         )
     if result:raise RuntimeError('Segmented wgrad launch failed: '+str(result))
-    CALLS['segmented']+=1
     INFO.update(chunks=len(segments),grid=grid)

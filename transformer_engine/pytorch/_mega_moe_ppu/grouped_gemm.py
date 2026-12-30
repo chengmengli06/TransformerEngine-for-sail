@@ -132,6 +132,20 @@ extern "C" void launch(void* a, void* b, void* table, int* rows, int* tiles,
     return build(header, args, source)
 
 
+def gemm_config(n, k):
+    if k <= 512 and n % 128 == 0:
+        return dict(block_m=256, block_n=128, stages=2, ctas_per_cu=2)
+    width = next((size for size in (256, 128) if n % size == 0), 64)
+    return dict(block_m=256, block_n=width, stages=3)
+
+
+def wgrad_config(m, n):
+    def tile(size):
+        return next((block for block in (256, 128, 64) if size % block == 0), 64)
+
+    return dict(block_m=tile(m), block_n=tile(n))
+
+
 def grouped_bf16(x, output, rows, tiles, pointers, transpose, block_m, block_n, stages,
                  ctas_per_cu=1):
     if x.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
@@ -166,12 +180,6 @@ def column_scales(scales):
     return scales.t().contiguous().t()
 
 
-def get_smem_config(stages, k, bm, bn, bk=128):
-    data = max(2 * bm * bn, stages * (bm + bn) * bk)
-    scale_bytes = ceil_div(k, bk) * 4 * (1 if bk % bn == 0 else 2)
-    return data + stages * bm * 4 + ceil_div(scale_bytes, 8) * 8, 128, 0
-
-
 def fp8_config(rows, experts, n, k):
     """Grouped no-pad tiles for the PPU1.5 expert projections."""
     m = ceil_div(rows, experts)
@@ -182,13 +190,12 @@ def fp8_config(rows, experts, n, k):
         bn = 128 if n % 128 == 0 else 64
         wm, wn = bm // 2, bn // 2 if bm == 32 else bn // 4
         stages = 3 if k > 384 and bn == 128 and bm == 64 else 2
-    return (get_num_sms(), bm, bn, 128, wm, wn,
-            stages, get_smem_config(stages, k, bm, bn))
+    return get_num_sms(), bm, bn, 128, wm, wn, stages
 
 
 @lru_cache(None)
 def _fp8_kernel(n, k, experts, config):
-    _, bm, bn, bk, wm, wn, stages, smem = config
+    _, bm, bn, _, wm, wn, stages = config
     code = f"""
 #include <zero_cta_fp8.cuh>
 using Gemm = moe_gemm::BlockScaled<{n},{k},{bm},{bn},{wm},{wn},{experts},{stages},-1>;
