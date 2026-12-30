@@ -3,7 +3,16 @@ from functools import lru_cache
 
 
 SOURCE=r'''
-#include <deep_gemm/impls/fp8_gemm.cuh>
+#include <hggc_fp8.h>
+#include <cute/tensor.hpp>
+#include <cutlass/cutlass.h>
+#include <cutlass/trace.h>
+#include <cutlass/arch/mma.h>
+#include <cutlass/gemm/gemm.h>
+#include <cutlass/numeric_types.h>
+#include <cute/ppu_util.hpp>
+#include <cutlass/gemm/config/gemm_configs.hpp>
+#include <cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp>
 #include <tools/util/include/cutlass/util/packed_stride.hpp>
 using namespace cute;
 using TrainingTileShape=Shape<Int<BM>,Int<BN>,_128>;
@@ -223,7 +232,7 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
     if ue8m0 or bf16_scales:
         import torch
     from pathlib import Path
-    from .grouped_gemm import INCLUDE as root, actlize
+    from .grouped_gemm import actlize
     compiler=Path('/usr/local/PPU_SDK/bin/hgcc')
     source='#define USE_HGGC\n#define USE_CLANG\n#define USE_ACWRAPPER\n'+SOURCE
     if resident_ctas:
@@ -342,8 +351,8 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
         digest.update(scale_headers[mainloop].encode())
     if vendor_schedule:
         digest.update(' '.join(llvm).encode())
-    digest.update(str(root).encode());digest.update(compiler.resolve().stat().st_mtime_ns.to_bytes(8,'little'))
-    for header in sorted((root/'deep_gemm').rglob('*.cuh')):digest.update(header.read_bytes())
+    digest.update(str(actlize()).encode());digest.update(compiler.resolve().stat().st_mtime_ns.to_bytes(8,'little'))
+    digest.update((actlize() / 'cutlass/gemm/collective/ppu_mma_aiu_multistage_with_scale.hpp').read_bytes())
     cache=Path(os.environ.get('MEGA_MOE_FP8_CACHE',str(Path.home()/'.cache/mega_moe_fp8')))/digest.hexdigest()[:20]
     cache.mkdir(parents=True,exist_ok=True);src=cache/'kernel.cu';lib=cache/'kernel.so'
     if not lib.exists():
@@ -361,7 +370,7 @@ def kernel(bm=128,bn=256,wm=32,wn=64,stages=3,vendor_schedule=False,a_scale_rows
                         header.parent.mkdir(parents=True, exist_ok=True)
                         header.write_text(contents)
                     command.append('-I'+str(overlay))
-                command.extend(('-I'+str(root), '-I'+str(actlize()), '-I'+str(actlize().parent)))
+                command.extend(('-I'+str(actlize()), '-I'+str(actlize().parent)))
                 for flag in llvm:
                     command.extend(('-Xllvm', flag))
                 with (cache/'build.log').open('w') as log:

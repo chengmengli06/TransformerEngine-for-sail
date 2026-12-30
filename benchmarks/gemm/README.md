@@ -676,3 +676,8 @@ complete-layer runs measured 15.176 / 15.216 ms BF16, 14.707 / 14.679 ms
 FP8 UE8M0 and 14.703 / 14.679 ms FP8 BF16 scales. Removing the orphaned
 dense epilogue after that replay leaves 11 headers reachable from the three
 grouped GEMM entry points. The header test checks this closure recursively.
+
+The FP8 weight-gradient JIT now instantiates the Actlize scaled collective
+directly. Its cache tracks the SDK mainloop and generated scale overlays.
+The native PPU tests passed with UE8M0 and BF16 scales after removing the
+transitive forward-kernel include and all derived include paths for wgrad.
