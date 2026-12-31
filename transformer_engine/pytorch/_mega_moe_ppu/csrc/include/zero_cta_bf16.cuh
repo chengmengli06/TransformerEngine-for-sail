@@ -41,45 +41,8 @@ struct GroupedParams {
 #ifdef NVTE_MOE_SCATTER
   const int* inverse;
   int pitch;
-#elif defined(NVTE_MOE_SWIGLU_GRAD)
-  const bf16* z;
-  const float* probability;
-  bf16* hidden;
-  float* partial;
 #endif
 };
-
-#ifdef NVTE_MOE_SWIGLU_GRAD
-// Each eight-lane subgroup owns a 64-channel contribution to dP.
-CUTLASS_DEVICE void adjoint(const GroupedParams& p, int row, int col, bool live, uint4 dh) {
-  using Pack = cutlass::AlignedArray<bf16, 8>;
-  float sum = 0.f;
-  if (live) {
-    const int64_t offset = int64_t(row) * 1024 + col;
-    const auto gate = *reinterpret_cast<const Pack*>(p.z + offset);
-    const auto up = *reinterpret_cast<const Pack*>(p.z + offset + 512);
-    const auto grad = *reinterpret_cast<const Pack*>(&dh);
-    const float prob = p.probability[row];
-    Pack dg, du, h;
-    CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < 8; ++i) {
-      float x = float(gate[i]), u = float(up[i]), d = float(grad[i]);
-      float sigmoid = __fdividef(1.f, 1.f + __expf(-x));
-      float silu = x * sigmoid;
-      sum += silu * u * d;
-      dg[i] = bf16(d * prob * u * sigmoid * (1.f + x * (1.f - sigmoid)));
-      du[i] = bf16(d * prob * silu);
-      h[i] = bf16(silu * u * prob);
-    }
-    *reinterpret_cast<Pack*>(p.output + offset) = dg;
-    *reinterpret_cast<Pack*>(p.output + offset + 512) = du;
-    *reinterpret_cast<Pack*>(p.hidden + int64_t(row) * 512 + col) = h;
-  }
-  for (int delta = 4; delta; delta /= 2)
-    sum += __shfl_xor_sync(0xffffffffu, sum, delta, 8);
-  if (live && col % 64 == 0) p.partial[int64_t(row) * 8 + col / 64] = sum;
-}
-#endif
 
 template<int M, int N, int Stages, bool Transpose, int Width, int Depth>
 struct Projection : Tile<M, N, Stages, false, !Transpose> {
@@ -90,7 +53,6 @@ struct Projection : Tile<M, N, Stages, false, !Transpose> {
   CUTLASS_DEVICE static void run(const GroupedParams& p, char* smem) {
     constexpr int columns = Width / N;
     int group = 0;
-#ifndef NVTE_MOE_SWIGLU_GRAD
     if constexpr (M == 256 && ((N == 256 && Stages == 3) || (N == 128 && Stages == 2)) && Depth >= 192 && Depth % 64 == 0) {
       // One expert per lane for the EP8 layout. Count completed experts,
       // including empty ones, then broadcast the selected bounds.
@@ -146,7 +108,6 @@ struct Projection : Tile<M, N, Stages, false, !Transpose> {
                                           fetch, smem, store);
       return;
     }
-#endif
     for (int id = blockIdx.x; id < columns * p.tiles[p.groups]; id += gridDim.x) {
       const int tile = id / columns;
       while (tile >= p.tiles[group + 1]) ++group;
@@ -164,26 +125,6 @@ struct Projection : Tile<M, N, Stages, false, !Transpose> {
 #ifdef NVTE_MOE_SCATTER
       auto coords = Base::positions();
       scatter<M, N>(p.output, p.inverse + begin, p.pitch, Width, e.m, mi, ni, acc, coords);
-#elif defined(NVTE_MOE_SWIGLU_GRAD)
-      auto coords = Base::positions();
-      auto* scratch = reinterpret_cast<bf16*>(smem);
-      static_assert(Base::kSmem >= M * (N + 8) * sizeof(bf16));
-      auto pairs = recast<cutlass::Array<float, 2>>(acc);
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(pairs); ++i) {
-        auto pos = coords(2 * i);
-        auto pair = cutlass::NumericArrayConverter<bf16, float, 2>{}(pairs(i));
-        auto* dst = scratch + get<0>(pos) * (N + 8) + get<1>(pos);
-        *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<uint32_t*>(pair.data());
-      }
-      __syncthreads();
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = threadIdx.x * 8; i < M * N; i += Base::kThreads * 8) {
-        const int row = begin + mi * M + i / N, col = ni * N + i % N;
-        auto value = *reinterpret_cast<uint4*>(scratch + i + (i / N) * 8);
-        adjoint(p, row, col, row < end, value);
-      }
-      __syncthreads();
 #else
       auto* dst = p.output + int64_t(begin) * Width;
       using Store = typename Base::Traits::CollectiveEpilogue;

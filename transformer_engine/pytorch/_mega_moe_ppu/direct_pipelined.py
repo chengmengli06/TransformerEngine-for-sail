@@ -909,13 +909,6 @@ class DirectPipelinedExperts(torch.autograd.Function):
                             pos.record_stream(probability_stream)
                             probability_ready = probability_stream.record_event()
                         probability_workspace.reusable = probability_ready
-            elif (
-                not ctx.fp8 and ctx.fused_pointwise and gy.size(1) == 2048 and z.size(1) == 1024
-                and os.environ.get("MEGA_MOE_FUSED_DH") == "1"
-            ):
-                from .fused_dh import dh_swiglu
-
-                dz, dp, recomputed_h = dh_swiglu(gy, t2, rows, tiles, z, gp)
             else:
                 if ctx.fp8 and ctx.fp8_unpack and workspace is not None:
                     dh = blockscale_fp8.matmul(gy_fp8, q2, rows)

@@ -288,7 +288,7 @@ def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
 @pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
 def test_zero_cta_staged_expert_epilogues():
     """Exercise short, empty and multi-tile experts through the native epilogues."""
-    from transformer_engine.pytorch._mega_moe_ppu import fused_dh, fused_return
+    from transformer_engine.pytorch._mega_moe_ppu import fused_pointwise, fused_return
     from transformer_engine.pytorch._mega_moe_ppu.pipelined import gemm
 
     def sample(*shape):
@@ -301,12 +301,12 @@ def test_zero_cta_staged_expert_epilogues():
         w = sample(4, k, n) if transpose else sample(4, n, k)
         table = torch.tensor([t.data_ptr() for t in w], device="cuda", dtype=torch.int64)
         out = gemm(x, w, rows, tiles, table, transpose=transpose)
+        for expert, (begin, end) in enumerate(((0, 0), (0, 111), (111, 400), (400, 512))):
+            if begin != end:
+                weight = w[expert] if transpose else w[expert].T
+                torch.testing.assert_close(out[begin:end], x[begin:end] @ weight,
+                                           rtol=0.01, atol=1e-3)
         if n == 2048:
-            for expert, (begin, end) in enumerate(((0, 0), (0, 111), (111, 400), (400, 512))):
-                if begin != end:
-                    weight = w[expert] if transpose else w[expert].T
-                    torch.testing.assert_close(out[begin:end], x[begin:end] @ weight,
-                                               rtol=0.01, atol=1e-3)
             permutation = torch.randperm(512, device="cuda", dtype=torch.int32)
             wire = torch.zeros((512, 2 * n + 16), device="cuda", dtype=torch.uint8)
             fused_return.extension().scatter(
@@ -318,7 +318,7 @@ def test_zero_cta_staged_expert_epilogues():
         else:
             z = sample(512, 1024).requires_grad_()
             prob = torch.rand(512, device="cuda", requires_grad=True)
-            dz, dp, h = fused_dh.dh_swiglu(x, table, rows, tiles, z.detach(), prob.detach())
+            dz, dp, h = fused_pointwise.backward_recompute(out, z.detach(), prob.detach())
             gate, up = z.float().chunk(2, dim=1)
             ref = torch.nn.functional.silu(gate) * up * prob[:, None]
             ref.backward(out.float())
