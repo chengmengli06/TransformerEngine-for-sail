@@ -265,11 +265,30 @@ def test_zero_cta_packed_fp8_experts():
 
 def test_zero_cta_return_rejects_unqualified_gemm(monkeypatch):
     """Check the launch guard before scatter compiles an extension."""
-    from transformer_engine.pytorch._mega_moe_ppu.fused_return import return_wire
+    from transformer_engine.pytorch._mega_moe_ppu.fused_ops import return_wire
 
     monkeypatch.setenv("MEGA_MOE_GEMM_PRESET", "unsupported")
     with pytest.raises(ValueError, match="qualified default GEMM"):
         return_wire(None, None, None, None, None, None, None)
+
+
+@pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
+def test_zero_cta_fused_return_headers():
+    """Exercise the shared extension with live, empty and reordered return slots."""
+    from transformer_engine.pytorch._mega_moe_ppu import fused_ops
+
+    ext = fused_ops.extension()
+    mapping = torch.tensor([1, -1, 0, 2], dtype=torch.int32, device="cuda")
+    rows = torch.tensor([0, 0, 3], dtype=torch.int32, device="cuda")
+    prob = torch.tensor([0.625, 0.25, 0.125, 0.0], device="cuda")
+    wire, inverse, valid = ext.prepare(mapping, prob, rows, 2048)
+    assert valid.item() and inverse.tolist() == [2, 0, 3, -1]
+    assert wire[:, :16].view(torch.float32)[:, 1].tolist() == [0.25, 0.0, 0.625, 0.125]
+    assert torch.equal(ext.prepare_cached(mapping, prob)[:, :16], wire[:, :16])
+    packets = wire.new_empty((8, wire.size(1)))
+    slots = ext.prepare_coalesced(mapping, prob, packets, 1, 2)
+    assert slots[:3].tolist() == [6, 2, 7]
+    assert torch.equal(packets[[2, 3, 6, 7], :16], wire[:, :16])
 
 
 def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
@@ -288,7 +307,7 @@ def test_zero_cta_fp8_tile_warp_shape(monkeypatch):
 @pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
 def test_zero_cta_staged_expert_epilogues():
     """Exercise short, empty and multi-tile experts through the native epilogues."""
-    from transformer_engine.pytorch._mega_moe_ppu import fused_pointwise, fused_return
+    from transformer_engine.pytorch._mega_moe_ppu import fused_ops
     from transformer_engine.pytorch._mega_moe_ppu.pipelined import gemm
 
     def sample(*shape):
@@ -309,7 +328,7 @@ def test_zero_cta_staged_expert_epilogues():
         if n == 2048:
             permutation = torch.randperm(512, device="cuda", dtype=torch.int32)
             wire = torch.zeros((512, 2 * n + 16), device="cuda", dtype=torch.uint8)
-            fused_return.extension().scatter(
+            fused_ops.scatter(
                 # One SM forces each CTA to prefetch across expert boundaries.
                 x, w[0], table, rows, tiles, wire, permutation, transpose, 1
             )
@@ -318,7 +337,7 @@ def test_zero_cta_staged_expert_epilogues():
         else:
             z = sample(512, 1024).requires_grad_()
             prob = torch.rand(512, device="cuda", requires_grad=True)
-            dz, dp, h = fused_pointwise.backward_recompute(out, z.detach(), prob.detach())
+            dz, dp, h = fused_ops.extension().backward_recompute(out, z.detach(), prob.detach())
             gate, up = z.float().chunk(2, dim=1)
             ref = torch.nn.functional.silu(gate) * up * prob[:, None]
             ref.backward(out.float())

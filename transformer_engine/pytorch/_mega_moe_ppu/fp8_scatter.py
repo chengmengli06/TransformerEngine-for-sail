@@ -37,7 +37,7 @@ def return_wire(activations, weight, rows, mapping, probability, inverse=None, o
                 reserve_sms=0, dense_payload=False):
     from .grouped_gemm import column_scales, fp8_config
     from .blockscale_fp8 import fc2_config
-    from .fused_return import extension
+    from .fused_ops import extension
 
     a, sa = activations
     b, sb = weight

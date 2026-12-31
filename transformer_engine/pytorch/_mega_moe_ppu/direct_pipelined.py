@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 from .zero_cta_route import CONTIGUOUS_PACKET_ALIGNMENT, extension, pack_compact, unpack_compact
-from . import blockscale_fp8
+from . import blockscale_fp8, fused_ops
 from .pipelined import comm_stream, enqueue, expert_wgrad, gemm, pointers
 
 def _wire_scale_bytes():
@@ -607,8 +607,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 wire = extension().backward_pack(y, gp, mapping, output)
             else:
-                from .fused_return import return_wire
-                result=return_wire(
+                result = fused_ops.return_wire(
                     h,w2[0],t2,rows,tiles,gp,mapping,return_inverse=reuse_inverse,
                     output=return_workspace.outgoing[i].view(size, stride)
                     if return_workspace is not None else None,
@@ -917,9 +916,7 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 else:
                     dh = gemm(gy, b2, rows, tiles, t2, transpose=True)
                 if ctx.fused_pointwise:
-                    from .fused_pointwise import backward_recompute
-
-                    dz, dp, recomputed_h = backward_recompute(dh, z, gp)
+                    dz, dp, recomputed_h = fused_ops.extension().backward_recompute(dh, z, gp)
                 else:
                     dz, dp = swiglu_backward(dh, z, weights=gp)
             if ctx.fp8_wgrad:
@@ -942,11 +939,10 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 dx_producer.wait_stream(main)
             if bf16_dx:
                 from .grouped_gemm import get_num_sms
-                from .fused_return import extension as return_extension
 
                 outgoing = return_workspace.outgoing[i].view(size, stride)
                 inverse = saved[i * width + 6]
-                return_extension().scatter(
+                fused_ops.scatter(
                     dz, w1[0], t1, rows, tiles, outgoing, inverse, True, get_num_sms(), dense_payload=True,
                 )
             elif ctx.fp8_scatter:
@@ -971,16 +967,18 @@ class DirectPipelinedExperts(torch.autograd.Function):
                 output = return_workspace.outgoing[i].view(size, stride) if return_workspace is not None else None
                 outgoing = ext.backward_pack(dx, dp, mapping, output)
             elif coalesced:
-                from .fused_return import extension as return_extension
                 from .grouped_gemm import get_num_sms
 
-                scatter = return_extension()
                 outgoing = return_workspace.outgoing.view(chunks * size, stride)
-                inverse = scatter.prepare_coalesced(mapping, dp, outgoing, i, size // ctx.group.size())
-                scatter.scatter(dz,w1[0],t1,rows,tiles,outgoing,inverse,True,get_num_sms(),coalesced=True)
+                inverse = fused_ops.extension().prepare_coalesced(
+                    mapping, dp, outgoing, i, size // ctx.group.size()
+                )
+                fused_ops.scatter(
+                    dz, w1[0], t1, rows, tiles, outgoing, inverse, True, get_num_sms(), coalesced=True
+                )
             else:
-                from .fused_return import return_wire
-                outgoing=return_wire(dz,w1[0],t1,rows,tiles,dp,mapping,transpose=True,
+                outgoing = fused_ops.return_wire(
+                    dz, w1[0], t1, rows, tiles, dp, mapping, transpose=True,
                     inverse=saved[i*width+6] if ctx.reuse_inverse else None,
                     output=return_workspace.outgoing[i].view(size, stride)
                     if return_workspace is not None else None)
