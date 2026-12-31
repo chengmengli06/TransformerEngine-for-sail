@@ -383,9 +383,13 @@ def test_zero_cta_fp8_expert_scatter(header_bytes):
 
 
 @pytest.mark.skipif(not Path("/usr/local/PPU_SDK/bin/hgcc").exists(), reason="PPU SDK required")
-@pytest.mark.parametrize("capacity", [256, 448])
-def test_zero_cta_segmented_weight_gradient(capacity):
-    """Accumulate partial expert tiles once across two chunks, keeping empty experts intact."""
+@pytest.mark.parametrize(
+    "capacity,inline_chunks,fc2_only",
+    [(256, 0, False), (448, 0, False), (256, 1, False), (448, 2, False),
+     (448, 2, True), (256, 3, True), (256, 4, False)],
+)
+def test_zero_cta_segmented_weight_gradient(monkeypatch, capacity, inline_chunks, fc2_only):
+    """Check device and inline pointer tables, including empty experts and FC2-only updates."""
     from transformer_engine.pytorch._mega_moe_ppu import segmented_wgrad
 
     def table(experts):
@@ -396,16 +400,19 @@ def test_zero_cta_segmented_weight_gradient(capacity):
     ref1, ref2 = fc1.clone(), fc2.clone()
     chunks = []
     # Include 321 and 385 rows to exercise the steady loop and a one-row tail.
-    for offsets in ([0, 0, 127, capacity], [0, 0, 63, capacity]):
+    monkeypatch.setenv("MEGA_MOE_INLINE_WGRAD_TABLE", str(int(inline_chunks > 0)))
+    for i in range(inline_chunks or 2):
+        offsets = [0, 0, 127 if i % 2 == 0 else 63, capacity]
         dz, x, dy, h = [
             torch.randn(capacity, n, device="cuda").mul_(0.125).bfloat16()
             for n in (1024, 2048, 2048, 512)
         ]
         chunks.append((dz, x, dy, h, torch.tensor(offsets, device="cuda", dtype=torch.int32)))
         for expert, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
-            ref1[expert].addmm_(dz[lo:hi].float().T, x[lo:hi].float())
+            if not fc2_only:
+                ref1[expert].addmm_(dz[lo:hi].float().T, x[lo:hi].float())
             ref2[expert].addmm_(dy[lo:hi].float().T, h[lo:hi].float())
     ptr1, ptr2 = table(fc1), table(fc2)
-    segmented_wgrad.accumulate(chunks, ptr1, ptr2)
+    segmented_wgrad.accumulate(chunks, ptr1, ptr2, fc2_only=fc2_only)
     torch.testing.assert_close(fc1, ref1, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(fc2, ref2, rtol=1e-4, atol=1e-4)
